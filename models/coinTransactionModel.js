@@ -9,12 +9,40 @@ const coinTransactionSchema = new mongoose.Schema(
     },
     transactionType: {
       type: String,
-      enum: ["deducted", "refunded", "purchased"],
+      // credited = an admin manually added coins, purchased = paid through the
+      // payment gateway, deducted = spent on an ad, refunded = returned after a
+      // rejected ad.
+      enum: ["deducted", "refunded", "purchased", "credited"],
       required: true,
     },
     coinsAmount: {
       type: Number,
       required: true,
+    },
+    /**
+     * Balance after this transaction was applied. Optional so records written
+     * before the ledger existed still render; new records always set it.
+     */
+    balanceAfter: {
+      type: Number,
+      default: null,
+    },
+    /**
+     * Who performed the action. Stored as a string rather than a User ref
+     * because the environment admin (`ADMIN_EMAIL`/`ADMIN_PASSWORD`) is not a
+     * database user - its id is the literal string "admin".
+     */
+    performedBy: {
+      type: String,
+      default: "",
+    },
+    performedByName: {
+      type: String,
+      default: "",
+    },
+    paymentId: {
+      type: String,
+      default: "",
     },
     adId: {
       type: mongoose.Schema.Types.ObjectId,
@@ -42,6 +70,7 @@ const coinTransactionSchema = new mongoose.Schema(
 // Index for faster queries
 coinTransactionSchema.index({ userId: 1, createdAt: -1 });
 coinTransactionSchema.index({ transactionType: 1 });
+coinTransactionSchema.index({ createdAt: -1 });
 
 export const CoinTransaction = mongoose.model(
   "CoinTransaction",

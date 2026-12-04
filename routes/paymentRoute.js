@@ -3,10 +3,11 @@ import {
   getUserCoins,
   getUserCoinUsage,
   getAdminUserCoinUsage,
+  getAllCoinTransactions,
   createUnlimitPayment,
   verifyUnlimitPayment,
 } from "../controllers/paymentController.js";
-import { isAuthenticated } from "../middleware/isAuthenticated.js";
+import { isAdmin, isAuthenticated } from "../middleware/isAuthenticated.js";
 
 const router = express.Router();
 
@@ -23,6 +24,12 @@ router.get(
   "/admin/user-coin-usage/:userId",
   isAuthenticated,
   getAdminUserCoinUsage,
+);
+router.get(
+  "/admin/coin-transactions",
+  isAuthenticated,
+  isAdmin,
+  getAllCoinTransactions,
 );
 
 export default router;

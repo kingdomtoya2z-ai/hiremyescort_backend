@@ -1500,6 +1500,25 @@ export const approveAd = async (req, res) => {
       console.log(
         `✅ Deducted ${requiredCoins} coins from user ${ad.userId} on re-approval. New balance: ${charged.coins}`,
       );
+
+      // Keep the admin ledger in step with the balance change.
+      try {
+        await CoinTransaction.create({
+          userId: ad.userId,
+          transactionType: "deducted",
+          coinsAmount: requiredCoins,
+          balanceAfter: charged.coins,
+          adId: ad._id,
+          adType: ad.adType,
+          reason: `Coins deducted for re-approving ${ad.adType} advertisement "${ad.title}"`,
+          status: "completed",
+        });
+      } catch (txnError) {
+        console.error(
+          "❌ Could not record re-approval coin transaction:",
+          txnError.message,
+        );
+      }
     }
 
     // Expiry is measured from approval, using the shared per-type window

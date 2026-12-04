@@ -2,7 +2,7 @@ import mongoose from "mongoose";
 import { User } from "../models/userModel.js";
 import { CoinTransaction } from "../models/coinTransactionModel.js";
 import { calculateCoins } from "../utils/coinCalculator.js";
-import { ensureString } from "../utils/sanitize.js";
+import { ensureString, escapeRegex } from "../utils/sanitize.js";
 
 // Unlimit API configuration
 const UNLIMIT_API_KEY = process.env.UNLIMIT_API_KEY;
@@ -320,6 +320,140 @@ export const getAdminUserCoinUsage = async (req, res) => {
   }
 };
 
+/**
+ * GET /api/v1/payment/admin/coin-transactions
+ *
+ * Admin coin ledger. Returns one page of transactions, newest first, with the
+ * user populated so the table can answer "coins added to which user". Filters:
+ *
+ *   page, limit       pagination
+ *   type              deducted | refunded | purchased | credited | all
+ *   userId            restrict to one user (used by the user detail page)
+ *   search            user name, email or phone
+ *
+ * `summary.byType` is computed over the same filter (not just the current
+ * page), so it can show totals for the whole filtered history.
+ */
+export const getAllCoinTransactions = async (req, res) => {
+  try {
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+    const limit = Math.min(
+      Math.max(parseInt(req.query.limit, 10) || 25, 1),
+      100,
+    );
+    const skip = (page - 1) * limit;
+
+    const TYPES = ["deducted", "refunded", "purchased", "credited"];
+    const filter = {};
+
+    const type = ensureString(req.query.type).trim();
+    if (type && type !== "all") {
+      if (!TYPES.includes(type)) {
+        return res.status(400).json({
+          success: false,
+          message: "Unknown transaction type",
+        });
+      }
+      filter.transactionType = type;
+    }
+
+    const userId = ensureString(req.query.userId).trim();
+    if (userId) {
+      if (!mongoose.Types.ObjectId.isValid(userId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid user ID format",
+        });
+      }
+      filter.userId = new mongoose.Types.ObjectId(userId);
+    }
+
+    const search = ensureString(req.query.search).trim();
+    if (search) {
+      const regex = new RegExp(escapeRegex(search), "i");
+      const matchingUsers = await User.find({
+        $or: [
+          { firstName: regex },
+          { lastName: regex },
+          { email: regex },
+          { phoneNo: regex },
+        ],
+      })
+        .select("_id")
+        .limit(500)
+        .lean();
+      const ids = matchingUsers.map((u) => u._id);
+
+      if (filter.userId) {
+        // Searching inside one user's history still has to match that user.
+        const matched = ids.some(
+          (id) => String(id) === String(filter.userId),
+        );
+        if (!matched) {
+          return res.status(200).json({
+            success: true,
+            transactions: [],
+            total: 0,
+            page,
+            limit,
+            totalPages: 0,
+            summary: { byType: {} },
+          });
+        }
+      } else {
+        filter.userId = { $in: ids };
+      }
+    }
+
+    const [transactions, total, summaryRows] = await Promise.all([
+      CoinTransaction.find(filter)
+        .populate({
+          path: "userId",
+          select: "firstName lastName email phoneNo",
+        })
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+      CoinTransaction.countDocuments(filter),
+      CoinTransaction.aggregate([
+        { $match: filter },
+        {
+          $group: {
+            _id: "$transactionType",
+            coins: { $sum: "$coinsAmount" },
+            count: { $sum: 1 },
+          },
+        },
+      ]),
+    ]);
+
+    const byType = {};
+    for (const row of summaryRows) {
+      byType[row._id] = { coins: row.coins, count: row.count };
+    }
+
+    return res.status(200).json({
+      success: true,
+      transactions,
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit),
+      summary: { byType },
+    });
+  } catch (error) {
+    console.error(
+      "❌ Error in getAllCoinTransactions:",
+      error.message,
+    );
+    return res.status(500).json({
+      success: false,
+      message: error.message || "Error fetching coin transactions",
+    });
+  }
+};
+
 // ============== UNLIMIT PAYMENT GATEWAY ==============
 
 // Create Unlimit payment link
@@ -467,6 +601,25 @@ export const verifyUnlimitPayment = async (req, res) => {
           success: false,
           message: "User not found",
         });
+      }
+
+      // Record the purchase so it appears in the admin coin ledger alongside
+      // manual top-ups. Logging failure must not undo a completed payment.
+      try {
+        await CoinTransaction.create({
+          userId,
+          transactionType: "purchased",
+          coinsAmount: coins,
+          balanceAfter: user.coins,
+          reason: `Coin purchase via payment gateway (₹${amountInRupees})`,
+          status: "completed",
+          paymentId: String(paymentId),
+        });
+      } catch (txnError) {
+        console.error(
+          "❌ Could not record purchase coin transaction:",
+          txnError.message,
+        );
       }
 
       return res.status(200).json({
