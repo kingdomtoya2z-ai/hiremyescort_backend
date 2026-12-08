@@ -355,6 +355,11 @@ export const getAllCoinTransactions = async (req, res) => {
         });
       }
       filter.transactionType = type;
+      // "Coins added by admin" means a manual top-up. Exclude automatic credits
+      // such as the registration welcome bonus (which has no performedBy).
+      if (type === "credited") {
+        filter.performedBy = { $gt: "" };
+      }
     }
 
     const userId = ensureString(req.query.userId).trim();
