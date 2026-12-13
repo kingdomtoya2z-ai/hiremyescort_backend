@@ -32,10 +32,8 @@ import {
   normalizeAdType,
   normalizeForCompare,
   normalizeTelegram,
-  telegramComparisonValue,
   validateTelegram,
   INVALID_TELEGRAM_MESSAGE,
-  buildCrossAccountQuery,
   similarity,
   stripExpiredAd,
   stripExpiredAds,
@@ -137,28 +135,6 @@ eq("a short handle is rejected", validateTelegram("@abc"), INVALID_TELEGRAM_MESS
 eq("a bad mobile is rejected", validateTelegram("12345"), INVALID_TELEGRAM_MESSAGE);
 eq("pasted link is stored bare", normalizeTelegram("https://t.me/senorita_2026/"), "senorita_2026");
 eq("@ is stripped", normalizeTelegram("@senorita_2026"), "senorita_2026");
-eq("a username compares case-insensitively",
-  telegramComparisonValue("@Senorita_2026"),
-  telegramComparisonValue("senorita_2026"));
-eq("a number compares to the last 10 digits",
-  telegramComparisonValue("+91 98765 43210"),
-  telegramComparisonValue("9876543210"));
-
-// The Telegram signal joins the other contact fields in the cross-account check.
-const telegramQuery = buildCrossAccountQuery("owner-1", {
-  title: "A long enough title",
-  telegram: "@shared_handle_99",
-});
-check("cross-account check includes the telegram index",
-  telegramQuery.$or.some((clause) => clause.telegramNormalized !== undefined),
-  "the same Telegram handle on another account must be caught");
-const phoneTelegramQuery = buildCrossAccountQuery("owner-1", {
-  title: "",
-  telegram: "9876543210",
-});
-check("a telegram phone is checked against the phone indexes too",
-  phoneTelegramQuery.$or.some((clause) => clause.contactNormalized !== undefined),
-  "reusing a call/WhatsApp number as Telegram must be caught");
 
 // Listing payloads must not leak a Telegram handle that has no button on the row.
 check("listing payload drops a golden telegram handle",

@@ -3,16 +3,12 @@ import { User } from "../models/userModel.js";
 import { Session } from "../models/sessionModel.js";
 import { CoinTransaction } from "../models/coinTransactionModel.js";
 import cloudinary from "./cloudinary.js";
-import { blockIdentities } from "./blocklist.js";
 
 /**
- * Shared account-removal helpers.
+ * Account-removal helpers.
  *
- * Removing a spam account must also remove the things that outlive its user
- * row: ads, Cloudinary images, sessions and coin transactions. The previous
- * `deleteUser` handled most of this, but the new bulk/ban paths need exactly
- * the same behaviour, and a second hand-written copy is how one path ends up
- * forgetting the images.
+ * Deleting an account must also remove the things that outlive its user row:
+ * ads, Cloudinary images, sessions and coin transactions.
  */
 
 /**
@@ -97,27 +93,4 @@ export const deleteUserCascade = async (
     imagesDeleted,
     imagesFound,
   };
-};
-
-/**
- * Add the account's email, phone and signup IP to the blocklist.
- *
- * These are what stop the same person registering again after the account
- * itself is gone. The canonical forms are stored, so a new Gmail alias or a
- * differently formatted phone number still matches.
- */
-export const blockUserIdentities = async (
-  user,
-  { reason = "", createdBy = "admin" } = {},
-) => {
-  if (!user) return [];
-
-  return blockIdentities(
-    [
-      { type: "email", value: user.email },
-      { type: "phone", value: user.phoneNo },
-      { type: "ip", value: user.signupIp },
-    ],
-    { reason, sourceUserId: user._id, createdBy },
-  );
 };
