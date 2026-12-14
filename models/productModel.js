@@ -7,6 +7,13 @@ const productSchema = new mongoose.Schema(
       ref: "User",
     },
     title: { type: String, required: true },
+    /**
+     * Public URL key, derived from `title`. Separate from `_id` so detail
+     * links read as `/call-girls/bangalore/details/college-girl-available`
+     * instead of a database id. Sparse because rows created before this field
+     * existed are backfilled by scripts/backfill-product-slugs.js.
+     */
+    slug: { type: String, unique: true, sparse: true, index: true },
     whatsapp: { type: String, required: true },
     contact: { type: String, required: true },
     /**

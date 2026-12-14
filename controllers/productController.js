@@ -34,6 +34,7 @@ import {
   sendAdApprovalMail,
   sendAdRejectionMail,
 } from "../emailVerify/sendAdStatusMail.js";
+import { uniqueProductSlug } from "../utils/productSlug.js";
 
 export const addProduct = async (req, res) => {
   try {
@@ -319,6 +320,7 @@ export const addProduct = async (req, res) => {
     const newProduct = await Product.create({
       userId,
       title,
+      slug: await uniqueProductSlug(title),
       whatsapp,
       contact,
       telegram,
@@ -469,7 +471,8 @@ export const getAllProduct = async (_, res) => {
 /**
  * GET /api/v1/product/:productId
  *
- * Public single-ad lookup, used by the Next.js detail page.
+ * Public single-ad lookup, used by the Next.js detail page. The path segment
+ * may be the legacy database id or the current title slug.
  *
  * Why this exists: the frontend used to resolve a profile by downloading the
  * entire catalogue from /getallproducts and indexing it by id. That payload has
@@ -486,17 +489,22 @@ export const getAllProduct = async (_, res) => {
  */
 export const getPublicProductById = async (req, res) => {
   try {
-    const { productId } = req.params;
+    const { productId: identifier } = req.params;
 
-    if (!mongoose.isValidObjectId(productId)) {
-      return res.status(404).json({
-        success: false,
-        message: "Advertisement not found",
-      });
-    }
+    /*
+     * Accept either the old database id or the new title slug.
+     *
+     * Existing links and admin screens still use `_id`; public detail URLs use
+     * `slug`. Supporting both here means an old link keeps working while the
+     * frontend 308s it to the readable URL, and the slug lookup never needs a
+     * second endpoint or a full catalogue download.
+     */
+    const lookup = mongoose.isValidObjectId(identifier)
+      ? { _id: identifier }
+      : { slug: String(identifier || "").toLowerCase() };
 
     const product = await Product.findOne({
-      _id: productId,
+      ...lookup,
       $or: [
         {
           status: "approved",
@@ -962,7 +970,11 @@ export const updateProduct = async (req, res) => {
     // ---------------------------
     // UPDATE FIELDS
     // ---------------------------
-    product.title = title ?? product.title;
+    const nextTitle = title ?? product.title;
+    if (nextTitle !== product.title || !product.slug) {
+      product.slug = await uniqueProductSlug(nextTitle, product._id);
+    }
+    product.title = nextTitle;
     product.whatsapp = nextWhatsapp;
     product.contact = nextContact;
     product.telegram = nextTelegram;
@@ -1230,7 +1242,11 @@ export const adminUpdateProduct = async (req, res) => {
       }
     }
 
-    product.title = title ?? product.title;
+    const nextTitle = title ?? product.title;
+    if (nextTitle !== product.title || !product.slug) {
+      product.slug = await uniqueProductSlug(nextTitle, product._id);
+    }
+    product.title = nextTitle;
     product.whatsapp = nextWhatsapp;
     product.contact = nextContact;
     product.telegram = nextTelegram;
