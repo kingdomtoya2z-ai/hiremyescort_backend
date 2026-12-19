@@ -737,6 +737,23 @@ export const updateUser = async (req, res) => {
     });
   }
 };
+/**
+ * Remove a user's Cloudinary profile picture, then delete the account and all
+ * of its related records. Shared by the single-user and bulk delete paths so
+ * both clean up exactly the same data.
+ */
+const purgeUserAccount = async (user) => {
+  if (user.profilePicPublicId) {
+    try {
+      await cloudinary.uploader.destroy(user.profilePicPublicId);
+    } catch (error) {
+      console.log("Error deleting profile pic from cloudinary:", error);
+    }
+  }
+
+  return deleteUserCascade(user._id, { deleteAds: true });
+};
+
 export const deleteUser = async (req, res) => {
   try {
     const { userId } = req.params;
@@ -769,21 +786,112 @@ export const deleteUser = async (req, res) => {
       }
     }
 
-    // Delete user's profile picture from cloudinary if exists
-    if (user.profilePicPublicId) {
-      try {
-        await cloudinary.uploader.destroy(user.profilePicPublicId);
-      } catch (error) {
-        console.log("Error deleting profile pic from cloudinary:", error);
-      }
-    }
-
-    const removed = await deleteUserCascade(userId, { deleteAds: true });
+    const removed = await purgeUserAccount(user);
 
     return res.status(200).json({
       success: true,
       message: "User and all associated data deleted successfully",
       ...removed,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+};
+
+/**
+ * Delete multiple users selected from the admin Users page.
+ *
+ * POST /api/v1/user/delete-users  { userIds: [...] }
+ *
+ * Each account is removed independently so one failure cannot abort the whole
+ * batch; the response reports what was deleted and what failed.
+ */
+export const deleteUsers = async (req, res) => {
+  try {
+    const rawUserIds = req.body?.userIds;
+
+    if (!Array.isArray(rawUserIds)) {
+      return res.status(400).json({
+        success: false,
+        message: "Select at least one user to delete",
+      });
+    }
+
+    const userIds = [
+      ...new Set(
+        rawUserIds
+          .map((id) => String(id ?? "").trim())
+          .filter(Boolean),
+      ),
+    ];
+
+    if (userIds.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Select at least one user to delete",
+      });
+    }
+
+    if (userIds.some((id) => !mongoose.isValidObjectId(id))) {
+      return res.status(400).json({
+        success: false,
+        message: "One or more user IDs are invalid",
+      });
+    }
+
+    const users = await User.find({ _id: { $in: userIds } });
+    const foundIds = new Set(users.map((user) => String(user._id)));
+    const notFound = userIds.filter((id) => !foundIds.has(id));
+
+    const deletedIds = [];
+    const failed = [];
+
+    for (const user of users) {
+      try {
+        await purgeUserAccount(user);
+        deletedIds.push(String(user._id));
+      } catch (error) {
+        console.error(`Failed to delete user ${user._id}:`, error);
+        failed.push({
+          userId: String(user._id),
+          message: error.message || "Delete failed",
+        });
+      }
+    }
+
+    if (deletedIds.length === 0 && failed.length > 0) {
+      return res.status(500).json({
+        success: false,
+        message: "Could not delete the selected users",
+        deletedIds,
+        notFound,
+        failed,
+      });
+    }
+
+    if (deletedIds.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "No matching users found",
+        deletedIds,
+        notFound,
+        failed,
+      });
+    }
+
+    const deletedCount = deletedIds.length;
+    return res.status(200).json({
+      success: true,
+      message: `Deleted ${deletedCount} user${deletedCount === 1 ? "" : "s"}${
+        failed.length ? ` (${failed.length} failed)` : ""
+      }`,
+      deletedCount,
+      deletedIds,
+      notFound,
+      failed,
     });
   } catch (error) {
     return res.status(500).json({

@@ -13,6 +13,7 @@ import {
   verify,
   verifyOTP,
   deleteUser,
+  deleteUsers,
   deductCoins,
   refundCoins,
   verifyToken,
@@ -86,6 +87,7 @@ router.get("/latest-users", isAuthenticated, isAdmin, getLatestUsers);
 router.get("/get-user/:userId", getUserById);
 router.put("/update/:userId", isAuthenticated, singleUpload, updateUser);
 router.delete("/delete-user/:userId", isAuthenticated, isAdmin, deleteUser);
+router.post("/delete-users", isAuthenticated, isAdmin, deleteUsers);
 router.put("/deduct-coins/:userId", isAuthenticated, isAdmin, deductCoins);
 router.put("/refund-coins/:userId", isAuthenticated, isAdmin, refundCoins);
 
