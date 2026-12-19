@@ -83,7 +83,7 @@ export const createCheckAndExpireAds = () => {
             try {
               const expiryPeriod = getExpiryLabel(ad.adType);
 
-              await sendAdExpiryMail(
+              const mailResult = await sendAdExpiryMail(
                 user.email,
                 ad.title,
                 ad._id.toString(),
@@ -91,9 +91,11 @@ export const createCheckAndExpireAds = () => {
                 expiryPeriod,
               );
 
-              console.log(
-                `📧 Expiry email sent to ${user.email} for ad ${ad._id}`,
-              );
+              if (!mailResult?.disabled) {
+                console.log(
+                  `📧 Expiry email sent to ${user.email} for ad ${ad._id}`,
+                );
+              }
             } catch (emailError) {
               console.error(
                 `❌ Failed to send expiry email for ad ${ad._id}:`,
