@@ -15,7 +15,6 @@ import startTokenCleanupJob, {
   startAdExpiryJob,
 } from "./utils/tokenScheduler.js";
 import { prerenderMiddleware } from "./middleware/prerenderMiddleware.js";
-import { maintenanceGuard } from "./middleware/maintenanceGuard.js";
 import { generalLimiter } from "./middleware/rateLimiter.js";
 import { getPrerenderHtml } from "./controllers/seoController.js";
 
@@ -40,10 +39,6 @@ app.set("trust proxy", 1);
 app.use(express.json());
 app.use(express.urlencoded({ extended: false }));
 app.use(cors());
-
-// Maintenance mode: when MAINTENANCE_MODE=true, freeze every API route with a
-// 503 before prerendering, rate limiting or any controller/DB work runs.
-app.use(maintenanceGuard);
 
 // Prerender middleware for bot traffic
 app.use(prerenderMiddleware);
