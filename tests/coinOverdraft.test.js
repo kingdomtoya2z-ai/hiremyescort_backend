@@ -25,7 +25,7 @@ import mongoose from "mongoose";
 import "dotenv/config";
 
 import { User } from "../models/userModel.js";
-import { spendCoins } from "../utils/coinLedger.js";
+import { addCoinsToWallets, spendCoins } from "../utils/coinLedger.js";
 
 let failures = 0;
 function check(label, condition, detail = "") {
@@ -48,6 +48,21 @@ async function makeUser(coins) {
     phoneNo: "9000000000",
     password: "not-a-real-password",
     coins,
+  });
+  created.push(user._id);
+  return user;
+}
+
+async function makeSplitUser(bonusCoins, boughtCoins) {
+  const user = await User.create({
+    firstName: "Overdraft",
+    lastName: "Split",
+    email: `probe-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${EMAIL_DOMAIN}`,
+    phoneNo: "9000000000",
+    password: "not-a-real-password",
+    coins: bonusCoins + boughtCoins,
+    bonusCoins,
+    boughtCoins,
   });
   created.push(user._id);
   return user;
@@ -147,17 +162,129 @@ console.log("\nConcurrent spends cannot overdraw:");
 }
 
 /*
- * A user with no `coins` field at all must fail closed, not be read as rich.
+ * A user with no balance fields at all must fail closed, not be read as rich.
  */
 {
-  const user = await makeUser(0);
-  await User.updateOne({ _id: user._id }, { $unset: { coins: "" } });
+  const user = await makeSplitUser(0, 0);
+  await User.updateOne(
+    { _id: user._id },
+    { $unset: { coins: "", bonusCoins: "", boughtCoins: "" } },
+  );
   const result = await spendCoins(user._id, 100);
   const after = await User.findById(user._id).lean();
 
   check("a missing balance field fails closed", result === null);
-  check("a missing balance field is not created as negative", after?.coins === undefined || after.coins >= 0,
-    `got ${after?.coins}`);
+  check(
+    "a missing balance field is not created as negative",
+    after?.coins === undefined || after.coins >= 0,
+    `got ${after?.coins}`,
+  );
+}
+
+/*
+ * Split wallets: bonus coins are always spent before bought coins, and the
+ * per-wallet balances stay consistent with the mirrored total.
+ */
+{
+  const user = await makeSplitUser(40, 100);
+  const first = await spendCoins(user._id, 100);
+  const afterFirst = await User.findById(user._id).lean();
+
+  check("a 40 bonus + 100 bought spend of 100 succeeds", Boolean(first));
+  check(
+    "bonus is consumed first, bought coins are left alone (bonus 0, bought 40)",
+    afterFirst.bonusCoins === 0 && afterFirst.boughtCoins === 40,
+    `got bonus ${afterFirst.bonusCoins}, bought ${afterFirst.boughtCoins}`,
+  );
+  check(
+    "mirrored total equals bonus + bought (40)",
+    afterFirst.coins === 40,
+    `got ${afterFirst.coins}`,
+  );
+
+  const second = await spendCoins(user._id, 40);
+  const afterSecond = await User.findById(user._id).lean();
+  check("the remaining bought coins are then spendable", Boolean(second));
+  check(
+    "both wallets and the total reach zero",
+    afterSecond.coins === 0 &&
+      afterSecond.bonusCoins === 0 &&
+      afterSecond.boughtCoins === 0,
+    `got coins ${afterSecond.coins}, bonus ${afterSecond.bonusCoins}, bought ${afterSecond.boughtCoins}`,
+  );
+  check(
+    "a further spend is refused (never negative)",
+    (await spendCoins(user._id, 1)) === null,
+  );
+}
+
+/*
+ * Concurrent spends across split wallets still cannot overdraw: 200 total
+ * (100 bonus + 100 bought) with four concurrent 100-coin spends -> exactly 2.
+ */
+{
+  const user = await makeSplitUser(100, 100);
+  const results = await Promise.all(
+    Array.from({ length: 4 }, () => spendCoins(user._id, 100)),
+  );
+  const succeeded = results.filter(Boolean).length;
+  const after = await User.findById(user._id).lean();
+
+  check(
+    `split-wallet concurrent spends -> exactly 2 succeed (got ${succeeded})`,
+    succeeded === 2,
+  );
+  check(
+    `split-wallet balances land on bonus 0, bought 0, total 0 (got ${after.bonusCoins}/${after.boughtCoins}/${after.coins})`,
+    after.bonusCoins === 0 &&
+      after.boughtCoins === 0 &&
+      after.coins === 0,
+  );
+}
+
+/*
+ * Adding coins by wallet: admin top-ups / purchases target bought only, bonus
+ * refunds target bonus only, and both keep the mirrored total exact.
+ */
+{
+  const user = await makeSplitUser(10, 20);
+  await addCoinsToWallets(user._id, { bought: 50 });
+  let after = await User.findById(user._id).lean();
+  check(
+    "adding 50 bought coins leaves bonus untouched (10/70/80)",
+    after.bonusCoins === 10 &&
+      after.boughtCoins === 70 &&
+      after.coins === 80,
+    `got ${after.bonusCoins}/${after.boughtCoins}/${after.coins}`,
+  );
+
+  await addCoinsToWallets(user._id, { bonus: 30 });
+  after = await User.findById(user._id).lean();
+  check(
+    "adding 30 bonus coins leaves bought untouched (40/70/110)",
+    after.bonusCoins === 40 &&
+      after.boughtCoins === 70 &&
+      after.coins === 110,
+    `got ${after.bonusCoins}/${after.boughtCoins}/${after.coins}`,
+  );
+}
+
+/*
+ * A legacy single-balance account is migrated to the bought wallet on first
+ * touch, without losing any spendable coins.
+ */
+{
+  const user = await makeUser(150);
+  const result = await spendCoins(user._id, 50);
+  const after = await User.findById(user._id).lean();
+  check("legacy balance spends normally", result?.coins === 100);
+  check(
+    "legacy balance migrates to bought coins (0 bonus, 100 bought, 100 total)",
+    after.bonusCoins === 0 &&
+      after.boughtCoins === 100 &&
+      after.coins === 100,
+    `got ${after.bonusCoins}/${after.boughtCoins}/${after.coins}`,
+  );
 }
 
 await cleanup();

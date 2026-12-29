@@ -16,9 +16,14 @@ import {
   isGmailAddress,
 } from "../utils/sanitize.js";
 import {
-  addCoins,
+  WALLET_BONUS,
+  WALLET_BOUGHT,
+  addCoinsToWallets,
   getBalance,
-  spendCoins,
+  spendCoinsDetailed,
+  walletBalances,
+  walletLabel,
+  withWalletFields,
 } from "../utils/coinLedger.js";
 import { DEFAULT_WELCOME_COINS } from "../models/settingsModel.js";
 import { getWelcomeCoins } from "../utils/platformSettings.js";
@@ -91,7 +96,11 @@ export const register = async (req, res) => {
       email: sanitizedEmail,
       phoneNo: sanitizedPhone,
       password: hashedPassword,
-      coins: welcomeCoins, // one-time welcome coins, granted only at signup
+      // The one-time welcome coins are free, so they live in the bonus wallet
+      // only. `coins` mirrors the total spendable balance for older clients.
+      coins: welcomeCoins,
+      bonusCoins: welcomeCoins,
+      boughtCoins: 0,
     });
     const token = jwt.sign({ id: newUser._id }, process.env.SECRET_KEY, {
       expiresIn: "10m",
@@ -108,6 +117,11 @@ export const register = async (req, res) => {
           transactionType: "credited",
           coinsAmount: welcomeCoins,
           balanceAfter: welcomeCoins,
+          wallet: WALLET_BONUS,
+          bonusCoinsAmount: welcomeCoins,
+          boughtCoinsAmount: 0,
+          bonusBalanceAfter: welcomeCoins,
+          boughtBalanceAfter: 0,
           reason: "Welcome bonus on registration",
           status: "completed",
         });
@@ -386,7 +400,7 @@ export const login = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: `Welcome back, ${exisistingUser.firstName}`,
-      user: exisistingUser,
+      user: withWalletFields(exisistingUser),
       accessToken,
       refreshToken,
     });
@@ -581,10 +595,12 @@ export const changePassword = async (req, res) => {
 
 export const allUser = async (_, res) => {
   try {
-    const users = await User.find();
+    const users = await User.find()
+      .select("-password -otp -otpExpiry -token")
+      .lean();
     return res.status(200).json({
       success: true,
-      users,
+      users: users.map(withWalletFields),
     });
   } catch (error) {
     return res.status(500).json({
@@ -598,10 +614,11 @@ export const getLatestUsers = async (req, res) => {
   try {
     const users = await User.find()
       .sort({ createdAt: -1 })
-      .select("-password -otp -otpExpiry -token");
+      .select("-password -otp -otpExpiry -token")
+      .lean();
     return res.status(200).json({
       success: true,
-      users,
+      users: users.map(withWalletFields),
     });
   } catch (error) {
     return res.status(500).json({
@@ -614,9 +631,9 @@ export const getLatestUsers = async (req, res) => {
 export const getUserById = async (req, res) => {
   try {
     const { userId } = req.params;
-    const user = await User.findById(userId).select(
-      "-password -otp -otpExpiry -token",
-    );
+    const user = await User.findById(userId)
+      .select("-password -otp -otpExpiry -token")
+      .lean();
     if (!user) {
       return res.status(404).json({
         success: false,
@@ -625,7 +642,7 @@ export const getUserById = async (req, res) => {
     }
     res.status(200).json({
       success: true,
-      user,
+      user: withWalletFields(user),
     });
   } catch (error) {
     return res.status(500).json({
@@ -728,7 +745,7 @@ export const updateUser = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: "Profile Updated Successfully",
-      user: updatedUser,
+      user: withWalletFields(updatedUser),
     });
   } catch (error) {
     return res.status(500).json({
@@ -921,28 +938,31 @@ export const deductCoins = async (req, res) => {
       });
     }
 
-    if (user.coins < coins) {
+    const before = walletBalances(user);
+    if (before.coins < coins) {
       return res.status(400).json({
         success: false,
-        message: `Insufficient coins. User has ${user.coins} coins but ${coins} required`,
+        message: `Insufficient coins. User has ${before.coins} coins but ${coins} required`,
       });
     }
 
-    // Atomic: the balance check and the decrement are one operation, so a
-    // concurrent ad post cannot spend the same coins between them. The previous
-    // `user.coins -= coins; await user.save()` also wrote back the whole stale
-    // document, which could silently discard a concurrent deduction.
-    const updated = await spendCoins(userId, coins);
+    // Atomic split-wallet spend: bonus first, then bought. The conditional
+    // decrement compares every balance, so a concurrent ad post cannot spend
+    // the same coins between the check and the write.
+    const spent = await spendCoinsDetailed(userId, coins);
 
-    if (!updated) {
+    if (!spent) {
       return res.status(400).json({
         success: false,
         message: `Insufficient coins. User has ${await getBalance(userId)} coins but ${coins} required`,
       });
     }
 
+    const updated = spent.user;
+    const updatedWallet = walletBalances(updated);
+
     console.log(
-      `✅ Deducted ${coins} coins from user ${userId}. New balance: ${updated.coins}`,
+      `✅ Deducted ${coins} coins from user ${userId} (bonus ${spent.bonusSpent}, bought ${spent.boughtSpent}). New balance: ${updatedWallet.coins}`,
     );
 
     // Keep the admin ledger complete for manual deductions too.
@@ -951,7 +971,15 @@ export const deductCoins = async (req, res) => {
         userId,
         transactionType: "deducted",
         coinsAmount: coins,
-        balanceAfter: updated.coins,
+        balanceAfter: updatedWallet.coins,
+        wallet: walletLabel({
+          bonus: spent.bonusSpent,
+          bought: spent.boughtSpent,
+        }),
+        bonusCoinsAmount: spent.bonusSpent,
+        boughtCoinsAmount: spent.boughtSpent,
+        bonusBalanceAfter: updatedWallet.bonusCoins,
+        boughtBalanceAfter: updatedWallet.boughtCoins,
         reason: ensureString(req.body.reason).trim().slice(0, 200) || "Coins deducted manually by admin",
         status: "completed",
         ...adminActor(req),
@@ -966,7 +994,11 @@ export const deductCoins = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: `${coins} coins deducted successfully`,
-      remainingCoins: updated.coins,
+      remainingCoins: updatedWallet.coins,
+      coins: updatedWallet.coins,
+      totalCoins: updatedWallet.coins,
+      bonusCoins: updatedWallet.bonusCoins,
+      boughtCoins: updatedWallet.boughtCoins,
     });
   } catch (error) {
     console.error("Error deducting coins:", error);
@@ -997,12 +1029,19 @@ export const refundCoins = async (req, res) => {
       });
     }
 
-    // Atomic increment: two admins topping up the same account at once must
-    // both land. The previous read-modify-write could silently drop one.
-    const updated = await addCoins(userId, coins);
+    // Admin top-ups are paid coins and land in the bought wallet only. They
+    // must never inflate the free signup-bonus wallet.
+    const updated = await addCoinsToWallets(userId, { bought: coins });
+    if (!updated) {
+      return res.status(404).json({
+        success: false,
+        message: "User not found",
+      });
+    }
+    const updatedWallet = walletBalances(updated);
 
     console.log(
-      `✅ Refunded ${coins} coins to user ${userId}. New balance: ${updated.coins}`,
+      `✅ Added ${coins} bought coins to user ${userId}. New balance: ${updatedWallet.coins} (bonus ${updatedWallet.bonusCoins}, bought ${updatedWallet.boughtCoins})`,
     );
 
     /*
@@ -1015,10 +1054,15 @@ export const refundCoins = async (req, res) => {
         userId,
         transactionType: "credited",
         coinsAmount: coins,
-        balanceAfter: updated.coins,
+        balanceAfter: updatedWallet.coins,
+        wallet: WALLET_BOUGHT,
+        bonusCoinsAmount: 0,
+        boughtCoinsAmount: coins,
+        bonusBalanceAfter: updatedWallet.bonusCoins,
+        boughtBalanceAfter: updatedWallet.boughtCoins,
         reason:
           ensureString(req.body.reason).trim().slice(0, 200) ||
-          "Coins added manually by admin",
+          "Coins added manually by admin (bought coins)",
         status: "completed",
         ...adminActor(req),
       });
@@ -1031,8 +1075,11 @@ export const refundCoins = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: `${coins} coins refunded successfully`,
-      totalCoins: updated.coins,
+      message: `${coins} bought coins added successfully`,
+      totalCoins: updatedWallet.coins,
+      coins: updatedWallet.coins,
+      bonusCoins: updatedWallet.bonusCoins,
+      boughtCoins: updatedWallet.boughtCoins,
     });
   } catch (error) {
     console.error("Error refunding coins:", error);

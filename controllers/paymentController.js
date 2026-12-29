@@ -3,6 +3,11 @@ import { User } from "../models/userModel.js";
 import { CoinTransaction } from "../models/coinTransactionModel.js";
 import { calculateCoins } from "../utils/coinCalculator.js";
 import { ensureString, escapeRegex } from "../utils/sanitize.js";
+import {
+  WALLET_BOUGHT,
+  addCoinsToWallets,
+  walletBalances,
+} from "../utils/coinLedger.js";
 
 // Unlimit API configuration
 const UNLIMIT_API_KEY = process.env.UNLIMIT_API_KEY;
@@ -12,11 +17,27 @@ const UNLIMIT_BASE_URL = "https://api.unlimit.com/api/v1";
 export const getUserCoins = async (req, res) => {
   try {
     const userId = req.id;
-    const user = await User.findById(userId).select("coins");
+    const user = await User.findById(userId)
+      .select("coins bonusCoins boughtCoins")
+      .lean();
+
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: "User not found",
+      });
+    }
+
+    const wallet = walletBalances(user);
 
     return res.status(200).json({
       success: true,
-      coins: user.coins,
+      // `coins` stays the total so older clients keep working; the wallet UI
+      // reads the two explicit balances.
+      coins: wallet.coins,
+      totalCoins: wallet.coins,
+      bonusCoins: wallet.bonusCoins,
+      boughtCoins: wallet.boughtCoins,
     });
   } catch (error) {
     return res.status(500).json({
@@ -594,12 +615,10 @@ export const verifyUnlimitPayment = async (req, res) => {
       const { coins, bonus, baseCoins, isBonusPackage, amountInRupees } =
         coinsData;
 
-      // Add coins to user
-      const user = await User.findByIdAndUpdate(
-        userId,
-        { $inc: { coins: coins } },
-        { new: true },
-      );
+      // Paid coins land in the bought wallet only (the signup gift is the only
+      // source of bonus coins). Atomic increment so a concurrent spend/top-up
+      // cannot be lost.
+      const user = await addCoinsToWallets(userId, { bought: coins });
 
       if (!user) {
         return res.status(404).json({
@@ -607,6 +626,7 @@ export const verifyUnlimitPayment = async (req, res) => {
           message: "User not found",
         });
       }
+      const wallet = walletBalances(user);
 
       // Record the purchase so it appears in the admin coin ledger alongside
       // manual top-ups. Logging failure must not undo a completed payment.
@@ -615,7 +635,12 @@ export const verifyUnlimitPayment = async (req, res) => {
           userId,
           transactionType: "purchased",
           coinsAmount: coins,
-          balanceAfter: user.coins,
+          balanceAfter: wallet.coins,
+          wallet: WALLET_BOUGHT,
+          bonusCoinsAmount: 0,
+          boughtCoinsAmount: coins,
+          bonusBalanceAfter: wallet.bonusCoins,
+          boughtBalanceAfter: wallet.boughtCoins,
           reason: `Coin purchase via payment gateway (₹${amountInRupees})`,
           status: "completed",
           paymentId: String(paymentId),
@@ -630,7 +655,9 @@ export const verifyUnlimitPayment = async (req, res) => {
       return res.status(200).json({
         success: true,
         message: "Payment verified and coins added successfully",
-        coins: user.coins,
+        coins: wallet.coins,
+        bonusCoins: wallet.bonusCoins,
+        boughtCoins: wallet.boughtCoins,
         addedCoins: coins,
         baseCoins,
         bonus,

@@ -147,7 +147,7 @@ check(
 );
 check(
   "guard appears BEFORE the refund",
-  rejectBody.indexOf("isExpiredAd(ad)") < rejectBody.indexOf("addCoins("),
+  rejectBody.indexOf("isExpiredAd(ad)") < rejectBody.indexOf("addCoinsToWallets("),
   "a guard placed after the refund does nothing",
 );
 check(
@@ -156,9 +156,41 @@ check(
   "rejecting an expired ad must not move it into the Rejected section",
 );
 check(
-  "still refunds a live paid ad",
-  /addCoins\(\s*ad\.userId\s*,\s*refundAmount\s*\)/.test(rejectBody),
-  "manual rejection of a genuinely live paid ad must keep refunding",
+  "still refunds a live paid ad to the wallets that funded it",
+  /addCoinsToWallets\(\s*ad\.userId\s*,\s*\{\s*bonus:\s*refundBonus\s*,\s*bought:\s*refundBought\s*,?\s*\}\s*\)/.test(
+    rejectBody,
+  ),
+  "manual rejection of a genuinely live paid ad must refund bonus/bought by source",
+);
+check(
+  "refund reads the ad's recorded funding breakdown",
+  /ad\.coinFunding/.test(rejectBody) &&
+    /recordedBonus/.test(rejectBody) &&
+    /recordedBought/.test(rejectBody),
+  "without the funding breakdown a bonus-funded ad would refund into the wrong wallet",
+);
+check(
+  "legacy ads without a breakdown fall back to ad-type cost",
+  /hasRecordedFunding\s*\?\s*recordedBought\s*:\s*coinCosts\[ad\.adType\]\s*\|\|\s*0/.test(
+    rejectBody,
+  ),
+  "pre-split ads still need a sensible bought-wallet refund",
+);
+check(
+  "admin top-up lands in bought coins only",
+  /addCoinsToWallets\(\s*userId\s*,\s*\{\s*bought:\s*coins\s*\}\s*\)/.test(
+    read("controllers/userController.js"),
+  ) &&
+    /addCoinsToWallets\(\s*userId\s*,\s*\{\s*bought:\s*coins\s*\}\s*\)/.test(
+      read("controllers/paymentController.js"),
+    ),
+  "both admin top-ups and gateway purchases must credit only bought coins",
+);
+check(
+  "signup welcome bonus lands in bonus coins only",
+  /bonusCoins:\s*welcomeCoins/.test(read("controllers/userController.js")) &&
+    /boughtCoins:\s*0/.test(read("controllers/userController.js")),
+  "registration must credit the bonus wallet, not bought coins",
 );
 
 /* ------------------------------------------------------------------ *
@@ -168,12 +200,19 @@ console.log("\nRefund decision table:");
 
 const COSTS = { free: 0, golden: 100, premium: 200 };
 
-/** Mirrors the guard order in rejectAd. */
-function refundFor(ad) {
-  if (ad.status === "rejected" && ad.coinsRefunded) return 0;
-  if (ad.status === "expired" || ad.isExpired) return 0;
-  return COSTS[ad.adType] || 0;
+/** Mirrors the guard order and source split in rejectAd. */
+function refundSplitFor(ad) {
+  if (ad.status === "rejected" && ad.coinsRefunded) return { bonus: 0, bought: 0 };
+  if (ad.status === "expired" || ad.isExpired) return { bonus: 0, bought: 0 };
+  const bonus = Math.max(0, Number(ad.coinFunding?.bonus) || 0);
+  const bought = Math.max(0, Number(ad.coinFunding?.bought) || 0);
+  if (bonus > 0 || bought > 0) return { bonus, bought };
+  return { bonus: 0, bought: COSTS[ad.adType] || 0 };
 }
+const refundFor = (ad) => {
+  const s = refundSplitFor(ad);
+  return s.bonus + s.bought;
+};
 
 const cases = [
   ["expired premium -> nothing back", { adType: "premium", status: "expired", isExpired: true, coinsRefunded: false }, 0],
@@ -190,6 +229,42 @@ const cases = [
 for (const [label, ad, expected] of cases) {
   const got = refundFor(ad);
   check(label, got === expected, `expected ${expected}, got ${got}`);
+}
+
+const splitCases = [
+  [
+    "bonus-funded golden refunds only to bonus",
+    { adType: "golden", status: "pending", coinFunding: { bonus: 100, bought: 0, total: 100 } },
+    { bonus: 100, bought: 0 },
+  ],
+  [
+    "bought-funded premium refunds only to bought",
+    { adType: "premium", status: "approved", coinFunding: { bonus: 0, bought: 200, total: 200 } },
+    { bonus: 0, bought: 200 },
+  ],
+  [
+    "mixed-funded premium refunds each source exactly",
+    { adType: "premium", status: "pending", coinFunding: { bonus: 60, bought: 140, total: 200 } },
+    { bonus: 60, bought: 140 },
+  ],
+  [
+    "legacy premium without breakdown falls back to bought 200",
+    { adType: "premium", status: "approved" },
+    { bonus: 0, bought: 200 },
+  ],
+  [
+    "expired bonus-funded ad still refunds nothing",
+    { adType: "premium", status: "expired", isExpired: true, coinFunding: { bonus: 200, bought: 0, total: 200 } },
+    { bonus: 0, bought: 0 },
+  ],
+];
+for (const [label, ad, expected] of splitCases) {
+  const got = refundSplitFor(ad);
+  check(
+    label,
+    got.bonus === expected.bonus && got.bought === expected.bought,
+    `expected ${JSON.stringify(expected)}, got ${JSON.stringify(got)}`,
+  );
 }
 
 /* ------------------------------------------------------------------ *
@@ -215,22 +290,32 @@ const all = files.map(read).join("\n");
  * "somebody added a fifth write" is only actionable if the report says where.
  */
 const sites = files.flatMap((file) =>
-  [...read(file).matchAll(/\$inc:\s*\{\s*coins:\s*([^}]+)\}|user\.coins\s*\+=/g)].map(
-    (m) => ({ file, expr: m[1]?.trim() || "manual top-up" }),
-  ),
+  [
+    ...read(file).matchAll(
+      /\$inc:\s*\{\s*coins:\s*([^,}\n]+)|user\.coins\s*\+=/g,
+    ),
+  ].map((m) => ({ file, expr: m[1]?.trim() || "manual top-up" })),
 );
 /*
  * Every write to a coin balance, in either direction, is one of a known set.
  *
- * Decreases are spending, not refunding. Increases are the only paths that can
- * give coins back, and there are exactly two `$inc` sites: the audited addCoins
- * helper in utils/coinLedger.js (shared by the rejection refund and the admin
- * top-up) and a verified payment. None of them is reachable by expiry.
+ * Both writes live in utils/coinLedger.js:
+ *   - spendCoinsDetailed atomically decrements coins + bonusCoins + boughtCoins
+ *   - addCoinsToWallets atomically increments coins + bonusCoins + boughtCoins
+ *
+ * No controller writes a balance directly any more; that is what makes the
+ * split-wallet refund (bonus back to bonus, bought back to bought) auditable
+ * in one place. None of these writes is reachable from the expiry job.
  */
 const KNOWN = new Map([
-  ["utils/coinLedger.js:value", "increase: refund + admin top-up via addCoins"],
-  ["utils/coinLedger.js:-value", "decrease: every spend via spendCoins"],
-  ["controllers/paymentController.js:coins", "increase: verified payment"],
+  [
+    "utils/coinLedger.js:-value",
+    "decrease: every spend (bonus-first) via spendCoinsDetailed",
+  ],
+  [
+    "utils/coinLedger.js:bonusAdd + boughtAdd",
+    "increase: refunds / admin top-ups / gateway purchases via addCoinsToWallets",
+  ],
 ]);
 
 const label = (s) => KNOWN.get(`${s.file}:${s.expr.replace(/;$/, "")}`);
@@ -239,9 +324,14 @@ const decreases = sites.filter((s) => label(s)?.startsWith("decrease"));
 const unknown = sites.filter((s) => !label(s));
 
 check(
-  `exactly 2 places increase a balance (found ${increases.length})`,
-  increases.length === 2,
+  `exactly 1 place increases a balance (found ${increases.length})`,
+  increases.length === 1,
   `an unrecognised balance increase is a refund path nobody has audited`,
+);
+check(
+  `exactly 1 place decreases a balance (found ${decreases.length})`,
+  decreases.length === 1,
+  `an unrecognised balance decrease is a spend path nobody has audited`,
 );
 check(
   `every balance write is a known site (${sites.length} total)`,
@@ -249,22 +339,36 @@ check(
   `unrecognised: ${unknown.map((s) => `${s.file} -> ${s.expr}`).join(", ")}`,
 );
 check(
-  "all coin writes live in coinLedger.js except the audited credits",
-  sites.every(
-    (s) =>
-      s.file === "utils/coinLedger.js" ||
-      label(s) === "increase: verified payment",
-  ),
+  "all coin writes live in coinLedger.js",
+  sites.every((s) => s.file === "utils/coinLedger.js"),
   "a controller writing a balance directly can overwrite a concurrent one",
 );
 check(
-  "the manual rejection refund is the only refund tied to an ad",
-  read("controllers/productController.js").includes("addCoins(ad.userId, refundAmount)"),
+  "the manual rejection refund goes through the audited split-wallet helper",
+  read("controllers/productController.js").includes(
+    "addCoinsToWallets(ad.userId, {",
+  ),
 );
 check(
-  "the admin top-up goes through the audited addCoins helper",
-  /const updated = await addCoins\(userId, coins\)/.test(read("controllers/userController.js")),
+  "admin top-ups go through the audited addCoinsToWallets helper (bought wallet)",
+  /await addCoinsToWallets\(userId,\s*\{\s*bought:\s*coins\s*\}\)/.test(
+    read("controllers/userController.js"),
+  ),
   "a read-modify-write here can silently lose one of two concurrent top-ups",
+);
+check(
+  "gateway purchases credit the bought wallet through the audited helper",
+  /await addCoinsToWallets\(userId,\s*\{\s*bought:\s*coins\s*\}\)/.test(
+    read("controllers/paymentController.js"),
+  ),
+  "the payment controller must not write the balance itself",
+);
+check(
+  "ad funding split is persisted at creation time",
+  /coinFunding:\s*fundingFromSpend\(spend\)/.test(
+    read("controllers/productController.js"),
+  ),
+  "an ad must remember which wallets paid so rejection can refund by source",
 );
 check(
   "expiry never appears in a coin increase",

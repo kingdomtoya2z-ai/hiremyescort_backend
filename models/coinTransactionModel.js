@@ -28,6 +28,36 @@ const coinTransactionSchema = new mongoose.Schema(
       default: null,
     },
     /**
+     * Which wallet(s) this movement touched:
+     *   bonus  - the free welcome wallet
+     *   bought - the admin top-up / payment wallet
+     *   mixed  - a spend or refund that drew on / returned to both wallets
+     * Empty for legacy records written before the split.
+     */
+    wallet: {
+      type: String,
+      enum: ["bonus", "bought", "mixed", ""],
+      default: "",
+    },
+    /** Split of `coinsAmount` that belongs to each wallet. */
+    bonusCoinsAmount: {
+      type: Number,
+      default: 0,
+    },
+    boughtCoinsAmount: {
+      type: Number,
+      default: 0,
+    },
+    /** Per-wallet balances after the movement, for exact ledger auditing. */
+    bonusBalanceAfter: {
+      type: Number,
+      default: null,
+    },
+    boughtBalanceAfter: {
+      type: Number,
+      default: null,
+    },
+    /**
      * Who performed the action. Stored as a string rather than a User ref
      * because the environment admin (`ADMIN_EMAIL`/`ADMIN_PASSWORD`) is not a
      * database user - its id is the literal string "admin".

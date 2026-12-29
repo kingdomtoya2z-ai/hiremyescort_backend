@@ -11,6 +11,8 @@ import {
   getUserAdsForDashboard,
   adminUpdateProduct,
   getPublicProductById,
+  setFeaturedAd,
+  getFeaturedAds,
 } from "../controllers/productController.js";
 import { isAdmin, isAuthenticated } from "../middleware/isAuthenticated.js";
 import { multipleUpload, runUpload } from "../middleware/multer.js";
@@ -35,6 +37,7 @@ router.get("/admin/all-ads", isAuthenticated, isAdmin, getAllAdsForAdmin);
 router.get("/admin/user-ads/:userId", isAuthenticated, isAdmin, getAdsByUser);
 router.put("/admin/approve/:adId", isAuthenticated, isAdmin, approveAd);
 router.put("/admin/reject/:adId", isAuthenticated, isAdmin, rejectAd);
+router.put("/admin/featured/:adId", isAuthenticated, isAdmin, setFeaturedAd);
 router.put(
   "/admin/update/:adId",
   isAuthenticated,
@@ -65,6 +68,11 @@ router.get("/search", async (req, res) => {
     const page = Math.max(Number(req.query.page) || 1, 1);
     const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 100);
     const skip = (page - 1) * limit;
+    // Listing pages render featured ads in their own pinned section above the
+    // regular grid and pass excludeFeatured=1 so no ad appears twice.
+    const excludeFeatured = ["1", "true"].includes(
+      String(req.query.excludeFeatured || "").toLowerCase(),
+    );
 
     /*
      * Public visibility: live approved ads plus expired ones.
@@ -161,6 +169,10 @@ router.get("/search", async (req, res) => {
       andClauses.push({ status: { $ne: "expired" } });
     }
 
+    if (excludeFeatured) {
+      andClauses.push({ featured: { $ne: true } });
+    }
+
     // FILTER 7: Free-text keyword, over the fields a visitor would search.
     const keyword = String(search || "").trim();
     if (keyword) {
@@ -219,12 +231,27 @@ router.get("/search", async (req, res) => {
                   default: 2,
                 },
               },
+              // Featured live ads rank above every other live ad; expired ads
+              // stay last even if someone featured one by mistake.
+              featuredSort: {
+                $cond: [
+                  {
+                    $and: [
+                      { $eq: ["$featured", true] },
+                      { $ne: ["$status", "expired"] },
+                      { $ne: ["$isExpired", true] },
+                    ],
+                  },
+                  0,
+                  1,
+                ],
+              },
             },
           },
-          { $sort: { expiredSort: 1, adTypeSort: 1, createdAt: -1 } },
+          { $sort: { expiredSort: 1, featuredSort: 1, adTypeSort: 1, createdAt: -1 } },
           { $skip: skip },
           { $limit: limit },
-          { $unset: ["adTypeSort", "expiredSort"] },
+          { $unset: ["adTypeSort", "expiredSort", "featuredSort"] },
         ],
       },
     },
@@ -279,6 +306,10 @@ console.log(
     });
   }
 });
+
+// Public live featured ads for the listing page's pinned section.
+// Must be registered before the `/:productId` catch-all below.
+router.get("/featured", getFeaturedAds);
 
 router.get("/api/v1/product/city/:citySlug", async (req, res) => {
   try {

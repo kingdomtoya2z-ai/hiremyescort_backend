@@ -5,10 +5,12 @@ import { CoinTransaction } from "../models/coinTransactionModel.js";
 import cloudinary from "../utils/cloudinary.js";
 import getDataUri from "../utils/dataUri.js";
 import {
-  addCoins,
+  addCoinsToWallets,
   getBalance,
   insufficientCoinsMessage,
-  spendCoins,
+  spendCoinsDetailed,
+  walletBalances,
+  walletLabel,
 } from "../utils/coinLedger.js";
 import {
   FREE_AD_LIMIT,
@@ -35,6 +37,26 @@ import {
   sendAdRejectionMail,
 } from "../emailVerify/sendAdStatusMail.js";
 import { uniqueProductSlug } from "../utils/productSlug.js";
+import { escapeRegex } from "../utils/sanitize.js";
+
+/** The admin may feature at most this many ads globally at once. */
+export const MAX_FEATURED_ADS = 5;
+
+/** Turn a spendCoinsDetailed result into the ad's persisted funding split. */
+const fundingFromSpend = (spent) => ({
+  bonus: spent?.bonusSpent || 0,
+  bought: spent?.boughtSpent || 0,
+  total: (spent?.bonusSpent || 0) + (spent?.boughtSpent || 0),
+});
+
+/** Ledger metadata describing which wallet(s) a movement touched. */
+const walletMovementFields = (wallet, bonusAmount = 0, boughtAmount = 0) => ({
+  wallet: walletLabel({ bonus: bonusAmount, bought: boughtAmount }) || "",
+  bonusCoinsAmount: bonusAmount,
+  boughtCoinsAmount: boughtAmount,
+  bonusBalanceAfter: wallet?.bonusCoins ?? null,
+  boughtBalanceAfter: wallet?.boughtCoins ?? null,
+});
 
 export const addProduct = async (req, res) => {
   try {
@@ -219,10 +241,11 @@ export const addProduct = async (req, res) => {
      * Cloudinary round-trip, so this value is already stale by the time it
      * would matter. spendCoins is what actually prevents an overdraft.
      */
-    if (adType !== "free" && user.coins < coinsNeeded) {
+    const walletBefore = walletBalances(user);
+    if (adType !== "free" && walletBefore.coins < coinsNeeded) {
       return res.status(400).json({
         success: false,
-        message: `Insufficient coins. You need ${coinsNeeded} coins for a ${adType} ad. You have ${user.coins} coins.`,
+        message: `Insufficient coins. You need ${coinsNeeded} coins for a ${adType} ad. You have ${walletBefore.coins} coins.`,
       });
     }
 
@@ -289,10 +312,13 @@ export const addProduct = async (req, res) => {
      * ad it never paid for.
      */
     let updatedUser = null;
+    let spend = null;
     if (adType !== "free" && coinsNeeded > 0) {
-      updatedUser = await spendCoins(userId, coinsNeeded);
+      // Bonus-first atomic spend; the returned split is stored on the ad so a
+      // later rejection refunds each wallet exactly what it paid.
+      spend = await spendCoinsDetailed(userId, coinsNeeded);
 
-      if (!updatedUser) {
+      if (!spend) {
         // Lost the race (or the balance was never there). Do not create the ad,
         // and do not leave the images we just uploaded orphaned in Cloudinary.
         await Promise.all(
@@ -312,7 +338,7 @@ export const addProduct = async (req, res) => {
         });
       }
 
-      // Send email to user about coin deduction
+      updatedUser = spend.user;
     }
 
     // create a product in DB
@@ -335,6 +361,7 @@ export const addProduct = async (req, res) => {
       terms,
       adType,
       productImg,
+      coinFunding: fundingFromSpend(spend),
     });
 
     // Save coin transaction record if coins were deducted
@@ -346,12 +373,19 @@ export const addProduct = async (req, res) => {
       console.log("   - adId:", newProduct._id);
 
       try {
+        const spendWallet = walletBalances(spend?.user);
         const transaction = await CoinTransaction.create({
           userId,
           transactionType: "deducted",
           coinsAmount: coinsNeeded,
+          balanceAfter: spendWallet.coins,
           adId: newProduct._id,
           adType: adType,
+          ...walletMovementFields(
+            spendWallet,
+            spend?.bonusSpent || 0,
+            spend?.boughtSpent || 0,
+          ),
           reason: `Coins deducted for ${adType} advertisement "${title}"`,
           status: "completed",
         });
@@ -376,15 +410,19 @@ export const addProduct = async (req, res) => {
 
     console.log("✅ Product created:", newProduct._id);
 
-    // Fetch current user coins to return in response
-    const userWithCoins = await User.findById(userId).select("coins");
-    const currentCoins = userWithCoins?.coins || 0;
+    // Fetch current wallet balances to return in response
+    const userWithCoins = await User.findById(userId)
+      .select("coins bonusCoins boughtCoins")
+      .lean();
+    const currentWallet = walletBalances(userWithCoins);
 
     return res.status(200).json({
       success: true,
       message: "Advertisement added successfully",
       product: newProduct,
-      coins: currentCoins,
+      coins: currentWallet.coins,
+      bonusCoins: currentWallet.bonusCoins,
+      boughtCoins: currentWallet.boughtCoins,
     });
   } catch (error) {
     console.error("❌ addProduct error:", error.message);
@@ -898,6 +936,7 @@ export const updateProduct = async (req, res) => {
 
     // Check if user has enough coins for paid ads when resubmitting
     let updatedUser = null;
+    let spend = null;
     if (newAdType !== "free" && coinsNeeded > 0) {
       const user = await User.findById(userId);
 
@@ -909,19 +948,20 @@ export const updateProduct = async (req, res) => {
         });
       }
 
-      if (user.coins < coinsNeeded) {
+      const walletBefore = walletBalances(user);
+      if (walletBefore.coins < coinsNeeded) {
         await discardNewUploads();
         return res.status(400).json({
           success: false,
-          message: `Insufficient coins. You need ${coinsNeeded} coins for a ${newAdType} ad. You have ${user.coins} coins.`,
+          message: `Insufficient coins. You need ${coinsNeeded} coins for a ${newAdType} ad. You have ${walletBefore.coins} coins.`,
         });
       }
 
-      // Deduct coins for resubmission/renewal. Atomic, so two concurrent edits
-      // cannot both spend the same balance.
-      updatedUser = await spendCoins(userId, coinsNeeded);
+      // Deduct coins for resubmission/renewal. Atomic split-wallet spend:
+      // bonus-first, then bought (so the ad records exactly which wallet paid).
+      spend = await spendCoinsDetailed(userId, coinsNeeded);
 
-      if (!updatedUser) {
+      if (!spend) {
         await discardNewUploads();
         return res.status(400).json({
           success: false,
@@ -933,18 +973,26 @@ export const updateProduct = async (req, res) => {
         });
       }
 
+      updatedUser = spend.user;
       console.log(
-        `💳 Deducted ${coinsNeeded} coins for ${newAdType} ad ${wantsRenew ? "renewal" : "resubmission"}. New balance: ${updatedUser.coins}`,
+        `💳 Deducted ${coinsNeeded} coins for ${newAdType} ad ${wantsRenew ? "renewal" : "resubmission"} (bonus ${spend.bonusSpent}, bought ${spend.boughtSpent}). New balance: ${walletBalances(updatedUser).coins}`,
       );
 
       // Create coin transaction record
       try {
+        const afterWallet = walletBalances(updatedUser);
         await CoinTransaction.create({
           userId,
           transactionType: "deducted",
           coinsAmount: coinsNeeded,
+          balanceAfter: afterWallet.coins,
           adId: productId,
           adType: newAdType,
+          ...walletMovementFields(
+            afterWallet,
+            spend.bonusSpent,
+            spend.boughtSpent,
+          ),
           reason: `Coins deducted for ${newAdType} advertisement ${wantsRenew ? "renewal" : "resubmission"} "${title ?? product.title}"`,
           status: "completed",
         });
@@ -1006,6 +1054,18 @@ export const updateProduct = async (req, res) => {
     product.adType = newAdType;
     product.productImg = updatedImages;
 
+    /*
+     * The refund breakdown always describes the coin charge currently attached
+     * to this ad. Paid edits/renewals just replaced it with the new spend;
+     * downgrading to Free clears any earlier paid funding so rejecting the free
+     * ad can never refund the old plan's coins.
+     */
+    if (spend) {
+      product.coinFunding = fundingFromSpend(spend);
+    } else if (newAdType === "free") {
+      product.coinFunding = { bonus: 0, bought: 0, total: 0 };
+    }
+
     if (wantsRenew) {
       /*
        * Renewal is a purchase, not a moderation event: the ad goes live as soon
@@ -1021,8 +1081,10 @@ export const updateProduct = async (req, res) => {
       product.expiryDate = calculateExpiryDate(newAdType, approvalDate);
       product.coinsRefunded = false;
     } else {
-      // A normal edit is re-moderated.
+      // A normal edit is re-moderated. A fresh paid charge is not refunded yet,
+      // even if an earlier version of this ad was.
       product.status = "pending";
+      if (spend) product.coinsRefunded = false;
     }
 
     await product.save();
@@ -1031,8 +1093,11 @@ export const updateProduct = async (req, res) => {
     // USER COINS
     // ---------------------------
     if (!updatedUser) {
-      updatedUser = await User.findById(userId).select("coins");
+      updatedUser = await User.findById(userId)
+        .select("coins bonusCoins boughtCoins")
+        .lean();
     }
+    const walletAfter = walletBalances(updatedUser);
 
     return res.status(200).json({
       success: true,
@@ -1042,7 +1107,9 @@ export const updateProduct = async (req, res) => {
           ? `Product updated successfully and ${coinsNeeded} coins deducted for resubmission`
           : "Product updated successfully",
       product,
-      coins: updatedUser?.coins || 0,
+      coins: walletAfter.coins,
+      bonusCoins: walletAfter.bonusCoins,
+      boughtCoins: walletAfter.boughtCoins,
       coinsDeducted: coinsNeeded,
       renewed: wantsRenew,
       status: product.status,
@@ -1291,16 +1358,184 @@ export const adminUpdateProduct = async (req, res) => {
   }
 };
 
+const categoryMap = {
+  "call-girls": ["Call Girls", "Escort"],
+  massage: ["Massage"],
+  "couple-friendly": ["Couple Friendly"],
+};
+
+const normalizeCategoryFilter = (category) => {
+  if (category && categoryMap[category]) return categoryMap[category];
+  if (category) return [String(category)];
+  return null;
+};
+
+const toWords = (value) => String(value).toLowerCase().replace(/-/g, " ").trim();
+
+/**
+ * PUT /api/v1/product/admin/featured/:adId
+ *
+ * Admin-only featured toggle. At most MAX_FEATURED_ADS ads may be featured at
+ * once, across all users and ad types. Body: { featured?: boolean }; omitting
+ * it flips the current state.
+ */
+export const setFeaturedAd = async (req, res) => {
+  try {
+    const { adId } = req.params;
+    const ad = await Product.findById(adId);
+    if (!ad) {
+      return res.status(404).json({
+        success: false,
+        message: "Advertisement not found",
+      });
+    }
+
+    let desired;
+    if (typeof req.body?.featured === "boolean") {
+      desired = req.body.featured;
+    } else if (req.body?.featured === "true" || req.body?.featured === "false") {
+      desired = req.body.featured === "true";
+    } else if (req.body?.featured === 1 || req.body?.featured === 0) {
+      desired = Boolean(Number(req.body.featured));
+    } else if (typeof req.body?.featured === "string" && req.body.featured !== "") {
+      desired = Boolean(req.body.featured) && req.body.featured !== "false";
+    } else {
+      desired = !ad.featured;
+    }
+
+    if (desired) {
+      const alreadyFeatured = Boolean(ad.featured);
+      if (!alreadyFeatured) {
+        const featuredCount = await Product.countDocuments({
+          featured: true,
+          _id: { $ne: ad._id },
+        });
+        if (featuredCount >= MAX_FEATURED_ADS) {
+          return res.status(400).json({
+            success: false,
+            message: `Up to ${MAX_FEATURED_ADS} ads can be featured at a time. Remove a featured ad before adding another.`,
+            featuredCount,
+            featuredLimit: MAX_FEATURED_ADS,
+          });
+        }
+      }
+    }
+
+    // Targeted update rather than ad.save(): legacy ads may not satisfy every
+    // current schema validator, and this only needs to flip one flag.
+    const updatedAd = await Product.findByIdAndUpdate(
+      adId,
+      { $set: { featured: desired } },
+      { new: true },
+    );
+
+    const featuredCount = await Product.countDocuments({ featured: true });
+    return res.status(200).json({
+      success: true,
+      message: desired
+        ? "Advertisement marked as featured"
+        : "Advertisement removed from featured",
+      ad: updatedAd,
+      featured: desired,
+      featuredCount,
+      featuredLimit: MAX_FEATURED_ADS,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+};
+
+/**
+ * GET /api/v1/product/featured
+ *
+ * Public live featured ads for the listing page's separate "Featured Ads"
+ * section, scoped to the current category/city/location/state. Only live
+ * approved ads are returned; a featured ad that is pending, rejected or expired
+ * stays in the admin list but is not shown publicly until it is live again.
+ */
+export const getFeaturedAds = async (req, res) => {
+  try {
+    const { category, city, location, state } = req.query;
+    const limit = Math.min(
+      Math.max(Number(req.query.limit) || MAX_FEATURED_ADS, 1),
+      20,
+    );
+
+    const base = {
+      featured: true,
+      status: "approved",
+      isExpired: { $ne: true },
+    };
+    const categories = normalizeCategoryFilter(category);
+    if (categories) base.category = { $in: categories };
+
+    const anchored = {};
+    const loose = {};
+    if (city) {
+      const w = toWords(city);
+      anchored.city = { $regex: `^${escapeRegex(w)}$`, $options: "i" };
+      loose.city = { $regex: escapeRegex(w), $options: "i" };
+    }
+    if (location) {
+      const w = toWords(location);
+      anchored.location = { $regex: `^${escapeRegex(w)}$`, $options: "i" };
+      loose.location = { $regex: escapeRegex(w), $options: "i" };
+    }
+    if (state) {
+      const w = toWords(state);
+      anchored.state = { $regex: `^${escapeRegex(w)}$`, $options: "i" };
+      loose.state = { $regex: escapeRegex(w), $options: "i" };
+    }
+
+    let products = await Product.find({ ...base, ...anchored }).lean();
+    if (products.length === 0 && Object.keys(loose).length > 0) {
+      products = await Product.find({ ...base, ...loose }).lean();
+    }
+
+    const typeOrder = { premium: 0, golden: 1, free: 2 };
+    products.sort((a, b) => {
+      const typeA = typeOrder[a.adType] ?? 2;
+      const typeB = typeOrder[b.adType] ?? 2;
+      if (typeA !== typeB) return typeA - typeB;
+      return new Date(b.createdAt) - new Date(a.createdAt);
+    });
+
+    const limited = products.slice(0, limit).map(stripExpiredAd);
+
+    return res.status(200).json({
+      success: true,
+      products: limited,
+      count: limited.length,
+      total: products.length,
+      featuredLimit: MAX_FEATURED_ADS,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+};
+
 // Admin functions
 export const getAllAdsForAdmin = async (req, res) => {
   try {
-    const { status, search, page, limit } = req.query;
+    const { status, search, page, limit, featured } = req.query;
 
     // Build a filter so the admin can request only what they need
     // (e.g. ?status=pending) instead of always downloading every ad.
     const filter = {};
     if (status) {
       filter.status = status;
+    }
+    const featuredFilter = String(featured ?? "").trim().toLowerCase();
+    if (featuredFilter === "true" || featuredFilter === "1") {
+      filter.featured = true;
+    } else if (featuredFilter === "false" || featuredFilter === "0") {
+      filter.featured = { $ne: true };
     }
     if (search) {
       const safeSearch = String(search).trim();
@@ -1327,9 +1562,10 @@ export const getAllAdsForAdmin = async (req, res) => {
 
     if (hasPagination) {
       const skip = (parsedPage - 1) * parsedLimit;
-      const [totalCount, ads] = await Promise.all([
+      const [totalCount, ads, featuredCount] = await Promise.all([
         Product.countDocuments(filter),
         query.sort({ createdAt: -1 }).skip(skip).limit(parsedLimit).lean(),
+        Product.countDocuments({ featured: true }),
       ]);
       return res.status(200).json({
         success: true,
@@ -1338,14 +1574,21 @@ export const getAllAdsForAdmin = async (req, res) => {
         total: totalCount,
         page: parsedPage,
         limit: parsedLimit,
+        featuredCount,
+        featuredLimit: MAX_FEATURED_ADS,
       });
     }
 
-    const ads = await query.sort({ createdAt: -1 });
+    const [ads, featuredCount] = await Promise.all([
+      query.sort({ createdAt: -1 }),
+      Product.countDocuments({ featured: true }),
+    ]);
     return res.status(200).json({
       success: true,
       message: "All advertisements fetched",
       ads,
+      featuredCount,
+      featuredLimit: MAX_FEATURED_ADS,
     });
   } catch (error) {
     return res.status(500).json({
@@ -1412,6 +1655,7 @@ export const approveAd = async (req, res) => {
     // If re-approving a rejected ad, deduct coins
     const isReApproval = ad.status === "rejected";
     const requiredCoins = isReApproval ? coinCosts[ad.adType] || 0 : 0;
+    let chargedSpend = null;
 
     if (isReApproval && requiredCoins > 0) {
       // Fetch user to check coin balance
@@ -1423,12 +1667,14 @@ export const approveAd = async (req, res) => {
         });
       }
 
-      // Check if user has enough coins
-      if (user.coins < requiredCoins) {
+      const walletBefore = walletBalances(user);
+
+      // Check if user has enough coins across both wallets
+      if (walletBefore.coins < requiredCoins) {
         return res.status(400).json({
           success: false,
-          message: `Insufficient coins. User has ${user.coins} coins but ${requiredCoins} required to re-approve this ${ad.adType} ad`,
-          userCoins: user.coins,
+          message: `Insufficient coins. User has ${walletBefore.coins} coins but ${requiredCoins} required to re-approve this ${ad.adType} ad`,
+          userCoins: walletBefore.coins,
           requiredCoins: requiredCoins,
         });
       }
@@ -1440,9 +1686,9 @@ export const approveAd = async (req, res) => {
       // read, so a concurrent $inc from a new ad can be silently overwritten and
       // the deduction lost — which then lets the user keep spending coins they no
       // longer have. The atomic conditional update cannot lose an update.
-      const charged = await spendCoins(ad.userId, requiredCoins);
+      chargedSpend = await spendCoinsDetailed(ad.userId, requiredCoins);
 
-      if (!charged) {
+      if (!chargedSpend) {
         return res.status(400).json({
           success: false,
           message: `Insufficient coins. User has ${await getBalance(ad.userId)} coins but ${requiredCoins} required to re-approve this ${ad.adType} ad`,
@@ -1451,8 +1697,9 @@ export const approveAd = async (req, res) => {
         });
       }
 
+      const afterWallet = walletBalances(chargedSpend.user);
       console.log(
-        `✅ Deducted ${requiredCoins} coins from user ${ad.userId} on re-approval. New balance: ${charged.coins}`,
+        `✅ Deducted ${requiredCoins} coins from user ${ad.userId} on re-approval (bonus ${chargedSpend.bonusSpent}, bought ${chargedSpend.boughtSpent}). New balance: ${afterWallet.coins}`,
       );
 
       // Keep the admin ledger in step with the balance change.
@@ -1461,9 +1708,14 @@ export const approveAd = async (req, res) => {
           userId: ad.userId,
           transactionType: "deducted",
           coinsAmount: requiredCoins,
-          balanceAfter: charged.coins,
+          balanceAfter: afterWallet.coins,
           adId: ad._id,
           adType: ad.adType,
+          ...walletMovementFields(
+            afterWallet,
+            chargedSpend.bonusSpent,
+            chargedSpend.boughtSpent,
+          ),
           reason: `Coins deducted for re-approving ${ad.adType} advertisement "${ad.title}"`,
           status: "completed",
         });
@@ -1481,7 +1733,8 @@ export const approveAd = async (req, res) => {
     const approvalDate = new Date();
     const expiryDate = calculateExpiryDate(ad.adType, approvalDate);
 
-    // Update ad status
+    // Update ad status. A re-approval's fresh charge replaces the funding
+    // breakdown, so any later rejection refunds this charge's exact wallets.
     const updatedAd = await Product.findByIdAndUpdate(
       adId,
       {
@@ -1490,6 +1743,8 @@ export const approveAd = async (req, res) => {
         approvalDate: approvalDate,
         expiryDate: expiryDate,
         isExpired: false,
+        coinsRefunded: false,
+        ...(chargedSpend ? { coinFunding: fundingFromSpend(chargedSpend) } : {}),
       },
       { new: true },
     );
@@ -1601,41 +1856,79 @@ export const rejectAd = async (req, res) => {
       premium: 200,
     };
 
-    const refundAmount = coinCosts[ad.adType] || 0;
+    /*
+     * Source-correct refund: each wallet gets back exactly what funded this ad.
+     *
+     * Ads charged after the split-wallet change carry `coinFunding` recording
+     * how many bonus and bought coins were spent. Legacy ads have no breakdown;
+     * they refund the published ad-type cost once, into the bought wallet
+     * (matching how legacy single balances are classified on migration).
+     */
+    const recordedBonus = Math.max(
+      0,
+      Number(ad.coinFunding?.bonus) || 0,
+    );
+    const recordedBought = Math.max(
+      0,
+      Number(ad.coinFunding?.bought) || 0,
+    );
+    const hasRecordedFunding = recordedBonus > 0 || recordedBought > 0;
+    const refundBonus = hasRecordedFunding ? recordedBonus : 0;
+    const refundBought = hasRecordedFunding
+      ? recordedBought
+      : coinCosts[ad.adType] || 0;
+
     let updatedUser = null;
     let refundedAmount = 0;
+    let refundedBonus = 0;
+    let refundedBought = 0;
 
-    if (refundAmount > 0) {
-      // Refund coins to user. Atomic so a concurrent deduction is not clobbered
-      // by a whole-document write.
-      updatedUser = await addCoins(ad.userId, refundAmount);
-      refundedAmount = refundAmount;
+    if (refundBonus + refundBought > 0) {
+      // Refund to the exact wallets. Atomic increment so a concurrent spend is
+      // not clobbered by a whole-document write.
+      updatedUser = await addCoinsToWallets(ad.userId, {
+        bonus: refundBonus,
+        bought: refundBought,
+      });
+      if (updatedUser) {
+        refundedBonus = refundBonus;
+        refundedBought = refundBought;
+        refundedAmount = refundBonus + refundBought;
+      }
     }
 
-    // Get user for email
+    // Get user for email (and to report the remaining total)
     if (!updatedUser) {
       updatedUser = await User.findById(ad.userId);
     }
+    const updatedWallet = walletBalances(updatedUser);
 
-    // Reject the ad and mark coins as refunded (once)
+    // Reject the ad and mark coins as refunded (once). If the user record was
+    // gone nothing moved, so the ad is not marked as refunded.
     const updatedAd = await Product.findByIdAndUpdate(
       adId,
       {
         status: "rejected",
         rejectReason: reason || "",
-        coinsRefunded: refundAmount > 0 ? true : false,
+        coinsRefunded: refundedAmount > 0,
       },
       { new: true },
     );
 
     // Save coin refund transaction record
-    if (refundAmount > 0) {
+    if (refundedAmount > 0) {
       await CoinTransaction.create({
         userId: ad.userId,
         transactionType: "refunded",
-        coinsAmount: refundAmount,
+        coinsAmount: refundedAmount,
+        balanceAfter: updatedWallet.coins,
         adId: adId,
         adType: ad.adType,
+        ...walletMovementFields(
+          updatedWallet,
+          refundedBonus,
+          refundedBought,
+        ),
         reason: `Coins refunded for rejected advertisement "${ad.title}"`,
         status: "completed",
       });
@@ -1645,11 +1938,7 @@ export const rejectAd = async (req, res) => {
     const user = await User.findById(ad.userId);
     if (user && user.email) {
       try {
-        const remainingCoins = updatedUser
-          ? updatedUser.coins
-          : user
-            ? user.coins
-            : 0;
+        const remainingCoins = updatedWallet.coins;
         await sendAdRejectionMail(
           user.email,
           ad.title,
@@ -1669,6 +1958,8 @@ export const rejectAd = async (req, res) => {
       message: `Advertisement rejected successfully${refundedAmount > 0 ? ` and ${refundedAmount} coins refunded to user` : ""}`,
       ad: updatedAd,
       refundedCoins: refundedAmount,
+      refundedBonusCoins: refundedBonus,
+      refundedBoughtCoins: refundedBought,
     });
   } catch (error) {
     return res.status(500).json({

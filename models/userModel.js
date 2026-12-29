@@ -29,7 +29,9 @@ const userSchema = new mongoose.Schema(
       unique: true,
       match: /^[6-9]\d{9}$/,
     },
-    coins: { type: Number, default: 0 }, // Coins for premium ads
+    coins: { type: Number, default: 0 }, // Total spendable coins (bonusCoins + boughtCoins)
+    bonusCoins: { type: Number, default: 0 }, // Free welcome coins granted at signup
+    boughtCoins: { type: Number, default: 0 }, // Coins added by an admin or bought via payment
   },
   { timestamps: true },
 );

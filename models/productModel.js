@@ -52,6 +52,20 @@ const productSchema = new mongoose.Schema(
     },
     rejectReason: { type: String, default: "" },
     coinsRefunded: { type: Boolean, default: false },
+    /**
+     * Which wallets funded the coin charge currently attached to this ad
+     * (bonus-first spending). A rejection refunds each wallet exactly what it
+     * contributed. Ads created before split wallets have no breakdown; the
+     * rejection handler falls back to the published ad-type cost in bought
+     * coins (legacy balances migrate to the bought wallet).
+     */
+    coinFunding: {
+      bonus: { type: Number, default: 0 },
+      bought: { type: Number, default: 0 },
+      total: { type: Number, default: 0 },
+    },
+    /** Admin-picked featured placement. At most MAX_FEATURED_ADS globally. */
+    featured: { type: Boolean, default: false },
     approvalDate: { type: Date, default: null },
     expiryDate: { type: Date, default: null },
     isExpired: { type: Boolean, default: false },
@@ -69,6 +83,15 @@ productSchema.index({
   city: 1,
   adType: 1,
   createdAt: -1,
+});
+
+// Featured ads are looked up on their own for the public listing section.
+productSchema.index({
+  featured: 1,
+  status: 1,
+  isExpired: 1,
+  category: 1,
+  city: 1,
 });
 
 export const Product = mongoose.model("Product", productSchema);
