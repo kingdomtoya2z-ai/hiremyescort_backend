@@ -64,7 +64,7 @@ const productSchema = new mongoose.Schema(
       bought: { type: Number, default: 0 },
       total: { type: Number, default: 0 },
     },
-    /** Admin-picked featured placement. At most MAX_FEATURED_ADS globally. */
+    /** Admin-picked featured placement. At most MAX_FEATURED_ADS per city. */
     featured: { type: Boolean, default: false },
     approvalDate: { type: Date, default: null },
     expiryDate: { type: Date, default: null },

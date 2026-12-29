@@ -39,8 +39,39 @@ import {
 import { uniqueProductSlug } from "../utils/productSlug.js";
 import { escapeRegex } from "../utils/sanitize.js";
 
-/** The admin may feature at most this many ads globally at once. */
+/** The admin may feature at most this many ads in each city at once. */
 export const MAX_FEATURED_ADS = 5;
+
+/** Normalize a city name so slug/punctuation/case variants share one quota. */
+const normalizeCityKey = (city) =>
+  String(city || "").trim().toLowerCase().replace(/-/g, " ").trim();
+
+/**
+ * Case-insensitive exact match for an ad's city. Used for the per-city
+ * featured cap and count so "Delhi" and "delhi" share the same quota.
+ */
+const featuredCityFilter = (city) => {
+  const normalized = normalizeCityKey(city);
+  if (!normalized) {
+    return {
+      $or: [
+        { city: { $exists: false } },
+        { city: null },
+        { city: "" },
+      ],
+    };
+  }
+  return {
+    city: { $regex: `^${escapeRegex(normalized)}$`, $options: "i" },
+  };
+};
+
+/** Count featured ads in one city, optionally ignoring the ad being moved. */
+const countFeaturedInCity = (city, excludeId = null) => {
+  const filter = { featured: true, ...featuredCityFilter(city) };
+  if (excludeId) filter._id = { $ne: excludeId };
+  return Product.countDocuments(filter);
+};
 
 /** Turn a spendCoinsDetailed result into the ad's persisted funding split. */
 const fundingFromSpend = (spent) => ({
@@ -772,6 +803,23 @@ export const updateProduct = async (req, res) => {
       });
     }
 
+    // A featured ad moving to another city must respect that city's cap too.
+    if (
+      product.featured &&
+      normalizeCityKey(nextCity) !== normalizeCityKey(product.city)
+    ) {
+      const targetFeaturedCount = await countFeaturedInCity(
+        nextCity,
+        product._id,
+      );
+      if (targetFeaturedCount >= MAX_FEATURED_ADS) {
+        return res.status(400).json({
+          success: false,
+          message: `"${nextCity}" already has the maximum of ${MAX_FEATURED_ADS} featured ads. Remove a featured ad there before moving this featured ad.`,
+        });
+      }
+    }
+
     // The same duplicate rule as posting, ignoring this ad's own row.
     const duplicate = await findDuplicateAd(
       product.userId,
@@ -1197,6 +1245,23 @@ export const adminUpdateProduct = async (req, res) => {
       });
     }
 
+    // A featured ad moving to another city must respect that city's cap too.
+    if (
+      product.featured &&
+      normalizeCityKey(nextCity) !== normalizeCityKey(product.city)
+    ) {
+      const targetFeaturedCount = await countFeaturedInCity(
+        nextCity,
+        product._id,
+      );
+      if (targetFeaturedCount >= MAX_FEATURED_ADS) {
+        return res.status(400).json({
+          success: false,
+          message: `"${nextCity}" already has the maximum of ${MAX_FEATURED_ADS} featured ads. Remove a featured ad there before moving this featured ad.`,
+        });
+      }
+    }
+
     const duplicate = await findDuplicateAd(
       product.userId,
       { title: title ?? product.title, about: about ?? product.about },
@@ -1375,9 +1440,9 @@ const toWords = (value) => String(value).toLowerCase().replace(/-/g, " ").trim()
 /**
  * PUT /api/v1/product/admin/featured/:adId
  *
- * Admin-only featured toggle. At most MAX_FEATURED_ADS ads may be featured at
- * once, across all users and ad types. Body: { featured?: boolean }; omitting
- * it flips the current state.
+ * Admin-only featured toggle. At most MAX_FEATURED_ADS ads may be featured per
+ * city, across all users and ad types; other cities have their own quota.
+ * Body: { featured?: boolean }; omitting it flips the current state.
  */
 export const setFeaturedAd = async (req, res) => {
   try {
@@ -1403,19 +1468,20 @@ export const setFeaturedAd = async (req, res) => {
       desired = !ad.featured;
     }
 
+    const featuredCity = String(ad.city || "").trim();
+
     if (desired) {
       const alreadyFeatured = Boolean(ad.featured);
       if (!alreadyFeatured) {
-        const featuredCount = await Product.countDocuments({
-          featured: true,
-          _id: { $ne: ad._id },
-        });
-        if (featuredCount >= MAX_FEATURED_ADS) {
+        const cityFeaturedCount = await countFeaturedInCity(ad.city, ad._id);
+        if (cityFeaturedCount >= MAX_FEATURED_ADS) {
           return res.status(400).json({
             success: false,
-            message: `Up to ${MAX_FEATURED_ADS} ads can be featured at a time. Remove a featured ad before adding another.`,
-            featuredCount,
+            message: `Up to ${MAX_FEATURED_ADS} ads can be featured per city. Remove a featured ad${featuredCity ? ` in ${featuredCity}` : ""} before adding another.`,
+            cityFeaturedCount,
+            featuredCity,
             featuredLimit: MAX_FEATURED_ADS,
+            featuredPerCityLimit: MAX_FEATURED_ADS,
           });
         }
       }
@@ -1429,16 +1495,22 @@ export const setFeaturedAd = async (req, res) => {
       { new: true },
     );
 
-    const featuredCount = await Product.countDocuments({ featured: true });
+    const [featuredCount, cityFeaturedCount] = await Promise.all([
+      Product.countDocuments({ featured: true }),
+      countFeaturedInCity(ad.city),
+    ]);
     return res.status(200).json({
       success: true,
       message: desired
-        ? "Advertisement marked as featured"
-        : "Advertisement removed from featured",
+        ? `Advertisement marked as featured${featuredCity ? ` in ${featuredCity}` : ""}`
+        : `Advertisement removed from featured${featuredCity ? ` in ${featuredCity}` : ""}`,
       ad: updatedAd,
       featured: desired,
       featuredCount,
+      cityFeaturedCount,
+      featuredCity,
       featuredLimit: MAX_FEATURED_ADS,
+      featuredPerCityLimit: MAX_FEATURED_ADS,
     });
   } catch (error) {
     return res.status(500).json({
@@ -1511,6 +1583,69 @@ export const getFeaturedAds = async (req, res) => {
       count: limited.length,
       total: products.length,
       featuredLimit: MAX_FEATURED_ADS,
+      featuredPerCityLimit: MAX_FEATURED_ADS,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+};
+
+/**
+ * GET /api/v1/product/admin/featured-ads?state=&city=
+ *
+ * Admin page for currently active (approved and non-expired) featured ads.
+ * State/city are optional exact, case-insensitive filters. `featuredCount`
+ * counts every featured ad in the selected scope regardless of status, which
+ * is what the per-city quota is enforced against; `activeFeaturedCount` is the
+ * subset shown here.
+ */
+export const getAdminFeaturedAds = async (req, res) => {
+  try {
+    const state = String(req.query.state || "").trim();
+    const city = String(req.query.city || "").trim();
+
+    const scopeFilter = { featured: true };
+    if (state) {
+      scopeFilter.state = {
+        $regex: `^${escapeRegex(toWords(state))}$`,
+        $options: "i",
+      };
+    }
+    if (city) {
+      scopeFilter.city = {
+        $regex: `^${escapeRegex(toWords(city))}$`,
+        $options: "i",
+      };
+    }
+
+    const activeFilter = {
+      ...scopeFilter,
+      status: "approved",
+      isExpired: { $ne: true },
+    };
+
+    const [ads, featuredCount] = await Promise.all([
+      Product.find(activeFilter)
+        .populate({
+          path: "userId",
+          select: "firstName lastName email phoneNo city state",
+        })
+        .sort({ state: 1, city: 1, createdAt: -1 })
+        .lean(),
+      Product.countDocuments(scopeFilter),
+    ]);
+
+    return res.status(200).json({
+      success: true,
+      ads,
+      total: ads.length,
+      activeFeaturedCount: ads.length,
+      featuredCount,
+      featuredLimit: MAX_FEATURED_ADS,
+      featuredPerCityLimit: MAX_FEATURED_ADS,
     });
   } catch (error) {
     return res.status(500).json({
@@ -1576,6 +1711,7 @@ export const getAllAdsForAdmin = async (req, res) => {
         limit: parsedLimit,
         featuredCount,
         featuredLimit: MAX_FEATURED_ADS,
+        featuredPerCityLimit: MAX_FEATURED_ADS,
       });
     }
 
@@ -1589,6 +1725,7 @@ export const getAllAdsForAdmin = async (req, res) => {
       ads,
       featuredCount,
       featuredLimit: MAX_FEATURED_ADS,
+      featuredPerCityLimit: MAX_FEATURED_ADS,
     });
   } catch (error) {
     return res.status(500).json({

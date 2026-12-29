@@ -13,6 +13,7 @@ import {
   getPublicProductById,
   setFeaturedAd,
   getFeaturedAds,
+  getAdminFeaturedAds,
 } from "../controllers/productController.js";
 import { isAdmin, isAuthenticated } from "../middleware/isAuthenticated.js";
 import { multipleUpload, runUpload } from "../middleware/multer.js";
@@ -34,6 +35,12 @@ router.put(
 
 // Admin routes
 router.get("/admin/all-ads", isAuthenticated, isAdmin, getAllAdsForAdmin);
+router.get(
+  "/admin/featured-ads",
+  isAuthenticated,
+  isAdmin,
+  getAdminFeaturedAds,
+);
 router.get("/admin/user-ads/:userId", isAuthenticated, isAdmin, getAdsByUser);
 router.put("/admin/approve/:adId", isAuthenticated, isAdmin, approveAd);
 router.put("/admin/reject/:adId", isAuthenticated, isAdmin, rejectAd);
