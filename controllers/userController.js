@@ -13,6 +13,7 @@ import { sendDeleteEmail } from "../emailVerify/sendAdStatusMail.js";
 import {
   ensureString,
   ensureNumber,
+  escapeRegex,
   isGmailAddress,
 } from "../utils/sanitize.js";
 import {
@@ -610,15 +611,89 @@ export const allUser = async (_, res) => {
   }
 };
 
+/**
+ * Fields the admin users table actually renders. Password/OTP/session fields
+ * are never sent, and dropping address/zip/tokenExpiry keeps each paginated
+ * response small even when the account table has many rows.
+ */
+const LATEST_USER_FIELDS =
+  "firstName lastName profilePic email role isVerified phoneNo city state coins bonusCoins boughtCoins createdAt";
+
+/** Whitelisted server-side sort for the admin users table. */
+const latestUserSort = (value) => {
+  const key = String(value || "").trim().toLowerCase();
+  if (key === "coins-desc") return { coins: -1, createdAt: -1, _id: -1 };
+  if (key === "coins-asc") return { coins: 1, createdAt: -1, _id: -1 };
+  if (key === "bonus-desc") return { bonusCoins: -1, createdAt: -1, _id: -1 };
+  if (key === "bought-desc") return { boughtCoins: -1, createdAt: -1, _id: -1 };
+  return { createdAt: -1, _id: -1 };
+};
+
+/**
+ * GET /api/v1/user/latest-users?page=&limit=&search=&sort=
+ *
+ * Admin users list. Supports server-side pagination, search and sorting so
+ * the dashboard only downloads one page instead of the entire account table.
+ * Calling without page/limit keeps the legacy "all users" response shape.
+ */
 export const getLatestUsers = async (req, res) => {
   try {
-    const users = await User.find()
-      .sort({ createdAt: -1 })
-      .select("-password -otp -otpExpiry -token")
-      .lean();
+    const rawPage = req.query.page;
+    const rawLimit = req.query.limit;
+    const paginate = rawPage !== undefined || rawLimit !== undefined;
+    const page = Math.max(Number(rawPage) || 1, 1);
+    const limit = Math.min(Math.max(Number(rawLimit) || 25, 1), 100);
+    const search = String(req.query.search || "").trim().slice(0, 100);
+    const sort = latestUserSort(req.query.sort);
+
+    const filter = {};
+    if (search) {
+      // Every token (e.g. "john doe" or an email fragment) must match at least
+      // one of the visible account fields.
+      const tokens = search.split(/\s+/).filter(Boolean).slice(0, 5);
+      filter.$and = tokens.map((token) => {
+        const rx = { $regex: escapeRegex(token), $options: "i" };
+        return {
+          $or: [
+            { firstName: rx },
+            { lastName: rx },
+            { email: rx },
+            { phoneNo: rx },
+          ],
+        };
+      });
+    }
+
+    if (!paginate) {
+      const users = await User.find(filter)
+        .sort(sort)
+        .select(LATEST_USER_FIELDS)
+        .lean();
+      return res.status(200).json({
+        success: true,
+        users: users.map(withWalletFields),
+        total: users.length,
+      });
+    }
+
+    const skip = (page - 1) * limit;
+    const [total, users] = await Promise.all([
+      User.countDocuments(filter),
+      User.find(filter)
+        .sort(sort)
+        .skip(skip)
+        .limit(limit)
+        .select(LATEST_USER_FIELDS)
+        .lean(),
+    ]);
+
     return res.status(200).json({
       success: true,
       users: users.map(withWalletFields),
+      total,
+      page,
+      limit,
+      totalPages: Math.max(Math.ceil(total / limit), 1),
     });
   } catch (error) {
     return res.status(500).json({

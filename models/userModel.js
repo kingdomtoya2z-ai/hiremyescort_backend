@@ -36,4 +36,10 @@ const userSchema = new mongoose.Schema(
   { timestamps: true },
 );
 
+// Admin users table: newest-first pagination plus the wallet sorts it exposes.
+userSchema.index({ createdAt: -1 });
+userSchema.index({ coins: -1, createdAt: -1 });
+userSchema.index({ bonusCoins: -1, createdAt: -1 });
+userSchema.index({ boughtCoins: -1, createdAt: -1 });
+
 export const User = mongoose.model("User", userSchema);
