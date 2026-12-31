@@ -38,39 +38,78 @@ import {
 } from "../emailVerify/sendAdStatusMail.js";
 import { uniqueProductSlug } from "../utils/productSlug.js";
 import { escapeRegex } from "../utils/sanitize.js";
+import {
+  MAX_FEATURED_ADS,
+  FEATURED_SCOPES,
+  activeFeaturedClauses,
+  normalizeFeaturedText,
+  normalizeCategoryKey,
+  countActiveFeatured,
+  expireFeaturedPlacements,
+  effectiveFeaturedScope,
+  featuredScopeValue,
+  isFeaturedCurrentlyActive,
+  featuredScopeClause,
+  publicFeaturedMatchClauses,
+  resolveFeaturedSearchLevel,
+} from "../utils/featured.js";
 
-/** The admin may feature at most this many ads in each city at once. */
-export const MAX_FEATURED_ADS = 5;
-
-/** Normalize a city name so slug/punctuation/case variants share one quota. */
-const normalizeCityKey = (city) =>
-  String(city || "").trim().toLowerCase().replace(/-/g, " ").trim();
+export { MAX_FEATURED_ADS };
 
 /**
- * Case-insensitive exact match for an ad's city. Used for the per-city
- * featured cap and count so "Delhi" and "delhi" share the same quota.
+ * Moving a featured ad to another city/state/category must respect the target
+ * container's five-ad quota for the placement's own scope. Returns an error
+ * message when the move would overflow, or null when it is allowed.
  */
-const featuredCityFilter = (city) => {
-  const normalized = normalizeCityKey(city);
-  if (!normalized) {
-    return {
-      $or: [
-        { city: { $exists: false } },
-        { city: null },
-        { city: "" },
-      ],
-    };
-  }
-  return {
-    city: { $regex: `^${escapeRegex(normalized)}$`, $options: "i" },
-  };
-};
+const featuredMoveConflict = async (product, { nextCity, nextState, nextCategory }) => {
+  if (!isFeaturedCurrentlyActive(product)) return null;
+  const scope = effectiveFeaturedScope(product);
 
-/** Count featured ads in one city, optionally ignoring the ad being moved. */
-const countFeaturedInCity = (city, excludeId = null) => {
-  const filter = { featured: true, ...featuredCityFilter(city) };
-  if (excludeId) filter._id = { $ne: excludeId };
-  return Product.countDocuments(filter);
+  if (scope === "city") {
+    if (normalizeFeaturedText(nextCity) === normalizeFeaturedText(product.city)) {
+      return null;
+    }
+    const count = await countActiveFeatured({
+      scope: "city",
+      value: nextCity,
+      excludeId: product._id,
+    });
+    if (count >= MAX_FEATURED_ADS) {
+      return `"${nextCity}" already has the maximum of ${MAX_FEATURED_ADS} city-featured ads. Remove a featured ad there before moving this featured ad.`;
+    }
+  }
+
+  if (scope === "state") {
+    if (normalizeFeaturedText(nextState) === normalizeFeaturedText(product.state)) {
+      return null;
+    }
+    const count = await countActiveFeatured({
+      scope: "state",
+      value: nextState,
+      excludeId: product._id,
+    });
+    if (count >= MAX_FEATURED_ADS) {
+      return `"${nextState}" already has the maximum of ${MAX_FEATURED_ADS} state-featured ads. Remove a featured ad there before moving this featured ad.`;
+    }
+  }
+
+  if (scope === "category") {
+    if (
+      normalizeCategoryKey(nextCategory) === normalizeCategoryKey(product.category)
+    ) {
+      return null;
+    }
+    const count = await countActiveFeatured({
+      scope: "category",
+      value: nextCategory,
+      excludeId: product._id,
+    });
+    if (count >= MAX_FEATURED_ADS) {
+      return `"${nextCategory}" already has the maximum of ${MAX_FEATURED_ADS} category-featured ads. Remove a featured ad there before moving this featured ad.`;
+    }
+  }
+
+  return null;
 };
 
 /** Turn a spendCoinsDetailed result into the ad's persisted funding split. */
@@ -803,21 +842,18 @@ export const updateProduct = async (req, res) => {
       });
     }
 
-    // A featured ad moving to another city must respect that city's cap too.
-    if (
-      product.featured &&
-      normalizeCityKey(nextCity) !== normalizeCityKey(product.city)
-    ) {
-      const targetFeaturedCount = await countFeaturedInCity(
-        nextCity,
-        product._id,
-      );
-      if (targetFeaturedCount >= MAX_FEATURED_ADS) {
-        return res.status(400).json({
-          success: false,
-          message: `"${nextCity}" already has the maximum of ${MAX_FEATURED_ADS} featured ads. Remove a featured ad there before moving this featured ad.`,
-        });
-      }
+    // A featured ad moving to another city/state/category must respect the
+    // target scope container's quota too.
+    const featuredMoveError = await featuredMoveConflict(product, {
+      nextCity,
+      nextState,
+      nextCategory: category ?? product.category,
+    });
+    if (featuredMoveError) {
+      return res.status(400).json({
+        success: false,
+        message: featuredMoveError,
+      });
     }
 
     // The same duplicate rule as posting, ignoring this ad's own row.
@@ -1245,21 +1281,18 @@ export const adminUpdateProduct = async (req, res) => {
       });
     }
 
-    // A featured ad moving to another city must respect that city's cap too.
-    if (
-      product.featured &&
-      normalizeCityKey(nextCity) !== normalizeCityKey(product.city)
-    ) {
-      const targetFeaturedCount = await countFeaturedInCity(
-        nextCity,
-        product._id,
-      );
-      if (targetFeaturedCount >= MAX_FEATURED_ADS) {
-        return res.status(400).json({
-          success: false,
-          message: `"${nextCity}" already has the maximum of ${MAX_FEATURED_ADS} featured ads. Remove a featured ad there before moving this featured ad.`,
-        });
-      }
+    // A featured ad moving to another city/state/category must respect the
+    // target scope container's quota too.
+    const featuredMoveError = await featuredMoveConflict(product, {
+      nextCity,
+      nextState,
+      nextCategory: category ?? product.category,
+    });
+    if (featuredMoveError) {
+      return res.status(400).json({
+        success: false,
+        message: featuredMoveError,
+      });
     }
 
     const duplicate = await findDuplicateAd(
@@ -1423,30 +1456,22 @@ export const adminUpdateProduct = async (req, res) => {
   }
 };
 
-const categoryMap = {
-  "call-girls": ["Call Girls", "Escort"],
-  massage: ["Massage"],
-  "couple-friendly": ["Couple Friendly"],
-};
-
-const normalizeCategoryFilter = (category) => {
-  if (category && categoryMap[category]) return categoryMap[category];
-  if (category) return [String(category)];
-  return null;
-};
-
-const toWords = (value) => String(value).toLowerCase().replace(/-/g, " ").trim();
-
 /**
  * PUT /api/v1/product/admin/featured/:adId
  *
- * Admin-only featured toggle. At most MAX_FEATURED_ADS ads may be featured per
- * city, across all users and ad types; other cities have their own quota.
- * Body: { featured?: boolean }; omitting it flips the current state.
+ * Admin-only featured placement control.
+ *   { featured: true, scope: "city"|"state"|"category"|"global", durationDays }
+ *   { featured: false }
+ *
+ * Each exact scope container (one city, one state, one category, or the single
+ * global list) allows MAX_FEATURED_ADS active placements. A placement expires
+ * automatically after durationDays and its overlay fields are cleared.
  */
 export const setFeaturedAd = async (req, res) => {
   try {
     const { adId } = req.params;
+    const now = new Date();
+    await expireFeaturedPlacements(now);
     const ad = await Product.findById(adId);
     if (!ad) {
       return res.status(404).json({
@@ -1465,52 +1490,153 @@ export const setFeaturedAd = async (req, res) => {
     } else if (typeof req.body?.featured === "string" && req.body.featured !== "") {
       desired = Boolean(req.body.featured) && req.body.featured !== "false";
     } else {
-      desired = !ad.featured;
+      desired = !isFeaturedCurrentlyActive(ad, now);
     }
 
-    const featuredCity = String(ad.city || "").trim();
+    if (!desired) {
+      const updatedAd = await Product.findByIdAndUpdate(
+        adId,
+        {
+          $set: {
+            featured: false,
+            featuredScope: "",
+            featuredStartedAt: null,
+            featuredExpiresAt: null,
+          },
+        },
+        { new: true },
+      );
+      const featuredCount = await countActiveFeatured({ now });
+      return res.status(200).json({
+        success: true,
+        message: `Advertisement removed from featured${ad.city ? ` (${ad.city})` : ""}`,
+        ad: updatedAd,
+        featured: false,
+        featuredScope: "",
+        featuredExpiresAt: null,
+        featuredCount,
+        scopeFeaturedCount: 0,
+        featuredLimit: MAX_FEATURED_ADS,
+        featuredPerCityLimit: MAX_FEATURED_ADS,
+        featuredPerScopeLimit: MAX_FEATURED_ADS,
+      });
+    }
 
-    if (desired) {
-      const alreadyFeatured = Boolean(ad.featured);
-      if (!alreadyFeatured) {
-        const cityFeaturedCount = await countFeaturedInCity(ad.city, ad._id);
-        if (cityFeaturedCount >= MAX_FEATURED_ADS) {
-          return res.status(400).json({
-            success: false,
-            message: `Up to ${MAX_FEATURED_ADS} ads can be featured per city. Remove a featured ad${featuredCity ? ` in ${featuredCity}` : ""} before adding another.`,
-            cityFeaturedCount,
-            featuredCity,
-            featuredLimit: MAX_FEATURED_ADS,
-            featuredPerCityLimit: MAX_FEATURED_ADS,
-          });
-        }
+    const scope = String(
+      req.body?.scope || req.body?.featuredScope || "",
+    )
+      .trim()
+      .toLowerCase();
+    if (!FEATURED_SCOPES.includes(scope)) {
+      return res.status(400).json({
+        success: false,
+        message:
+          "Choose where the ad is featured: city only, state-wide, category-wide or global.",
+      });
+    }
+
+    const rawDays = req.body?.durationDays ?? req.body?.duration ?? req.body?.days;
+    const durationDays = Number(rawDays);
+    if (
+      !Number.isInteger(durationDays) ||
+      durationDays < 1 ||
+      durationDays > 365
+    ) {
+      return res.status(400).json({
+        success: false,
+        message:
+          "Choose how long the ad stays featured: enter a whole number of days from 1 to 365.",
+      });
+    }
+
+    const scopeValue = featuredScopeValue(ad, scope);
+    if (
+      scope !== "global" &&
+      !String(scopeValue || "").trim()
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: `This ad has no ${scope} set, so it cannot be featured at ${scope} scope.`,
+      });
+    }
+
+    const alreadyFeatured = isFeaturedCurrentlyActive(ad, now);
+    const existingScope = effectiveFeaturedScope(ad);
+    const keepsExistingSlot = alreadyFeatured && existingScope === scope;
+
+    if (!keepsExistingSlot) {
+      const scopeFeaturedCount = await countActiveFeatured({
+        scope,
+        value: scope === "global" ? undefined : scopeValue,
+        excludeId: ad._id,
+        now,
+      });
+      if (scopeFeaturedCount >= MAX_FEATURED_ADS) {
+        const scopeLabel =
+          scope === "global"
+            ? "the global list"
+            : `${scope} "${scopeValue}"`;
+        return res.status(400).json({
+          success: false,
+          message: `Up to ${MAX_FEATURED_ADS} ads can be featured in each ${scope === "global" ? "global list" : scope}. ${scopeLabel} is full — remove a featured ad there first.`,
+          scope,
+          featuredScope: scope,
+          scopeValue: scope === "global" ? "global" : scopeValue,
+          scopeFeaturedCount,
+          featuredLimit: MAX_FEATURED_ADS,
+          featuredPerCityLimit: MAX_FEATURED_ADS,
+          featuredPerScopeLimit: MAX_FEATURED_ADS,
+        });
       }
     }
 
+    const featuredStartedAt = now;
+    const featuredExpiresAt = new Date(
+      now.getTime() + durationDays * 24 * 60 * 60 * 1000,
+    );
+
     // Targeted update rather than ad.save(): legacy ads may not satisfy every
-    // current schema validator, and this only needs to flip one flag.
+    // current schema validator, and this only changes the placement overlay.
     const updatedAd = await Product.findByIdAndUpdate(
       adId,
-      { $set: { featured: desired } },
+      {
+        $set: {
+          featured: true,
+          featuredScope: scope,
+          featuredStartedAt,
+          featuredExpiresAt,
+        },
+      },
       { new: true },
     );
 
-    const [featuredCount, cityFeaturedCount] = await Promise.all([
-      Product.countDocuments({ featured: true }),
-      countFeaturedInCity(ad.city),
+    const [featuredCount, scopeFeaturedCount] = await Promise.all([
+      countActiveFeatured({ now }),
+      countActiveFeatured({
+        scope,
+        value: scope === "global" ? undefined : scopeValue,
+        now,
+      }),
     ]);
+
     return res.status(200).json({
       success: true,
-      message: desired
-        ? `Advertisement marked as featured${featuredCity ? ` in ${featuredCity}` : ""}`
-        : `Advertisement removed from featured${featuredCity ? ` in ${featuredCity}` : ""}`,
+      message: `Advertisement featured (${scope === "global" ? "global" : `${scope}: ${scopeValue}`}) for ${durationDays} day${durationDays === 1 ? "" : "s"}`,
       ad: updatedAd,
-      featured: desired,
+      featured: true,
+      featuredScope: scope,
+      featuredScopeValue: scope === "global" ? "global" : scopeValue,
+      featuredStartedAt,
+      featuredExpiresAt,
+      durationDays,
       featuredCount,
-      cityFeaturedCount,
-      featuredCity,
+      scopeFeaturedCount,
+      cityFeaturedCount:
+        scope === "city" ? scopeFeaturedCount : undefined,
+      featuredCity: ad.city || "",
       featuredLimit: MAX_FEATURED_ADS,
       featuredPerCityLimit: MAX_FEATURED_ADS,
+      featuredPerScopeLimit: MAX_FEATURED_ADS,
     });
   } catch (error) {
     return res.status(500).json({
@@ -1521,52 +1647,34 @@ export const setFeaturedAd = async (req, res) => {
 };
 
 /**
- * GET /api/v1/product/featured
+ * GET /api/v1/product/featured?category=&city=&location=&state=
  *
- * Public live featured ads for the listing page's separate "Featured Ads"
- * section, scoped to the current category/city/location/state. Only live
- * approved ads are returned; a featured ad that is pending, rejected or expired
- * stays in the admin list but is not shown publicly until it is live again.
+ * Public live featured ads for the pinned section, strictly matching the
+ * selected search level:
+ *   - city search      -> city-scoped placements for that exact city
+ *   - state search     -> state-scoped placements for that exact state
+ *   - category search  -> category-scoped placements for that category plus
+ *                         global placements (no location selected)
+ *   - no filters       -> global placements only
+ * Scoped placements never bleed into parent or child searches.
  */
 export const getFeaturedAds = async (req, res) => {
   try {
     const { category, city, location, state } = req.query;
     const limit = Math.min(
-      Math.max(Number(req.query.limit) || MAX_FEATURED_ADS, 1),
+      Math.max(Number(req.query.limit) || MAX_FEATURED_ADS * 2, 1),
       20,
     );
+    const now = new Date();
+    await expireFeaturedPlacements(now);
 
-    const base = {
-      featured: true,
-      status: "approved",
-      isExpired: { $ne: true },
-    };
-    const categories = normalizeCategoryFilter(category);
-    if (categories) base.category = { $in: categories };
+    const clauses = publicFeaturedMatchClauses(
+      { category, city, location, state },
+      now,
+    );
+    clauses.push({ status: "approved" }, { isExpired: { $ne: true } });
 
-    const anchored = {};
-    const loose = {};
-    if (city) {
-      const w = toWords(city);
-      anchored.city = { $regex: `^${escapeRegex(w)}$`, $options: "i" };
-      loose.city = { $regex: escapeRegex(w), $options: "i" };
-    }
-    if (location) {
-      const w = toWords(location);
-      anchored.location = { $regex: `^${escapeRegex(w)}$`, $options: "i" };
-      loose.location = { $regex: escapeRegex(w), $options: "i" };
-    }
-    if (state) {
-      const w = toWords(state);
-      anchored.state = { $regex: `^${escapeRegex(w)}$`, $options: "i" };
-      loose.state = { $regex: escapeRegex(w), $options: "i" };
-    }
-
-    let products = await Product.find({ ...base, ...anchored }).lean();
-    if (products.length === 0 && Object.keys(loose).length > 0) {
-      products = await Product.find({ ...base, ...loose }).lean();
-    }
-
+    const products = await Product.find({ $and: clauses }).lean();
     const typeOrder = { premium: 0, golden: 1, free: 2 };
     products.sort((a, b) => {
       const typeA = typeOrder[a.adType] ?? 2;
@@ -1582,8 +1690,10 @@ export const getFeaturedAds = async (req, res) => {
       products: limited,
       count: limited.length,
       total: products.length,
+      searchLevel: resolveFeaturedSearchLevel({ category, city, state }),
       featuredLimit: MAX_FEATURED_ADS,
       featuredPerCityLimit: MAX_FEATURED_ADS,
+      featuredPerScopeLimit: MAX_FEATURED_ADS,
     });
   } catch (error) {
     return res.status(500).json({
@@ -1594,40 +1704,56 @@ export const getFeaturedAds = async (req, res) => {
 };
 
 /**
- * GET /api/v1/product/admin/featured-ads?state=&city=
+ * GET /api/v1/product/admin/featured-ads?state=&city=&scope=
  *
- * Admin page for currently active (approved and non-expired) featured ads.
- * State/city are optional exact, case-insensitive filters. `featuredCount`
- * counts every featured ad in the selected scope regardless of status, which
- * is what the per-city quota is enforced against; `activeFeaturedCount` is the
- * subset shown here.
+ * Admin page for currently active (approved and non-expired) placements.
+ * State/city filter by the ad's own location; scope optionally limits to one
+ * placement scope. `quota` reports the exact container selected (city, state,
+ * or global when no location filter is chosen) and `scopeCounts` reports totals
+ * by scope across all containers.
  */
 export const getAdminFeaturedAds = async (req, res) => {
   try {
     const state = String(req.query.state || "").trim();
     const city = String(req.query.city || "").trim();
+    const requestedScope = String(req.query.scope || "").trim().toLowerCase();
+    const now = new Date();
+    await expireFeaturedPlacements(now);
 
-    const scopeFilter = { featured: true };
+    const and = activeFeaturedClauses(now);
     if (state) {
-      scopeFilter.state = {
-        $regex: `^${escapeRegex(toWords(state))}$`,
-        $options: "i",
-      };
+      and.push({
+        state: {
+          $regex: `^${escapeRegex(normalizeFeaturedText(state))}$`,
+          $options: "i",
+        },
+      });
     }
     if (city) {
-      scopeFilter.city = {
-        $regex: `^${escapeRegex(toWords(city))}$`,
-        $options: "i",
-      };
+      and.push({
+        city: {
+          $regex: `^${escapeRegex(normalizeFeaturedText(city))}$`,
+          $options: "i",
+        },
+      });
+    }
+    if (FEATURED_SCOPES.includes(requestedScope)) {
+      and.push(
+        requestedScope === "city"
+          ? featuredScopeClause("city")
+          : { featuredScope: requestedScope },
+      );
     }
 
     const activeFilter = {
-      ...scopeFilter,
-      status: "approved",
-      isExpired: { $ne: true },
+      $and: [
+        ...and,
+        { status: "approved" },
+        { isExpired: { $ne: true } },
+      ],
     };
 
-    const [ads, featuredCount] = await Promise.all([
+    const [ads, featuredCount, scopeCountsEntries, quota] = await Promise.all([
       Product.find(activeFilter)
         .populate({
           path: "userId",
@@ -1635,7 +1761,32 @@ export const getAdminFeaturedAds = async (req, res) => {
         })
         .sort({ state: 1, city: 1, createdAt: -1 })
         .lean(),
-      Product.countDocuments(scopeFilter),
+      Product.countDocuments({ $and: and }),
+      Promise.all(
+        FEATURED_SCOPES.map(async (scopeName) => [
+          scopeName,
+          await countActiveFeatured({ scope: scopeName, now }),
+        ]),
+      ),
+      // The quota badge only makes sense for a single exact container. With a
+      // city or state selected that container is known; with no location filter
+      // it is only "one container" for the global list or unfiltered views.
+      city
+        ? countActiveFeatured({ scope: "city", value: city, now }).then(
+            (count) => ({ scope: "city", value: city, count, limit: MAX_FEATURED_ADS }),
+          )
+        : state
+          ? countActiveFeatured({ scope: "state", value: state, now }).then(
+              (count) => ({ scope: "state", value: state, count, limit: MAX_FEATURED_ADS }),
+            )
+          : !requestedScope || requestedScope === "global"
+            ? countActiveFeatured({ scope: "global", now }).then((count) => ({
+                scope: "global",
+                value: "global",
+                count,
+                limit: MAX_FEATURED_ADS,
+              }))
+            : Promise.resolve(null),
     ]);
 
     return res.status(200).json({
@@ -1644,8 +1795,11 @@ export const getAdminFeaturedAds = async (req, res) => {
       total: ads.length,
       activeFeaturedCount: ads.length,
       featuredCount,
+      scopeCounts: Object.fromEntries(scopeCountsEntries),
+      quota,
       featuredLimit: MAX_FEATURED_ADS,
       featuredPerCityLimit: MAX_FEATURED_ADS,
+      featuredPerScopeLimit: MAX_FEATURED_ADS,
     });
   } catch (error) {
     return res.status(500).json({
@@ -1658,6 +1812,8 @@ export const getAdminFeaturedAds = async (req, res) => {
 // Admin functions
 export const getAllAdsForAdmin = async (req, res) => {
   try {
+    const now = new Date();
+    await expireFeaturedPlacements(now);
     const { status, search, page, limit, featured } = req.query;
 
     // Build a filter so the admin can request only what they need
@@ -1669,6 +1825,7 @@ export const getAllAdsForAdmin = async (req, res) => {
     const featuredFilter = String(featured ?? "").trim().toLowerCase();
     if (featuredFilter === "true" || featuredFilter === "1") {
       filter.featured = true;
+      filter.$and = [{ $or: [ { featuredExpiresAt: { $exists: false } }, { featuredExpiresAt: null }, { featuredExpiresAt: { $gt: now } } ] }];
     } else if (featuredFilter === "false" || featuredFilter === "0") {
       filter.featured = { $ne: true };
     }
@@ -1700,7 +1857,7 @@ export const getAllAdsForAdmin = async (req, res) => {
       const [totalCount, ads, featuredCount] = await Promise.all([
         Product.countDocuments(filter),
         query.sort({ createdAt: -1 }).skip(skip).limit(parsedLimit).lean(),
-        Product.countDocuments({ featured: true }),
+        Product.countDocuments({ $and: activeFeaturedClauses(now) }),
       ]);
       return res.status(200).json({
         success: true,
@@ -1712,12 +1869,13 @@ export const getAllAdsForAdmin = async (req, res) => {
         featuredCount,
         featuredLimit: MAX_FEATURED_ADS,
         featuredPerCityLimit: MAX_FEATURED_ADS,
+        featuredPerScopeLimit: MAX_FEATURED_ADS,
       });
     }
 
     const [ads, featuredCount] = await Promise.all([
       query.sort({ createdAt: -1 }),
-      Product.countDocuments({ featured: true }),
+      Product.countDocuments({ $and: activeFeaturedClauses(now) }),
     ]);
     return res.status(200).json({
       success: true,
@@ -1726,6 +1884,7 @@ export const getAllAdsForAdmin = async (req, res) => {
       featuredCount,
       featuredLimit: MAX_FEATURED_ADS,
       featuredPerCityLimit: MAX_FEATURED_ADS,
+      featuredPerScopeLimit: MAX_FEATURED_ADS,
     });
   } catch (error) {
     return res.status(500).json({
@@ -1738,6 +1897,7 @@ export const getAllAdsForAdmin = async (req, res) => {
 export const getAdsByUser = async (req, res) => {
   try {
     const { userId } = req.params;
+    await expireFeaturedPlacements();
 
     const userAds = await Product.find({ userId }).sort({ createdAt: -1 });
 

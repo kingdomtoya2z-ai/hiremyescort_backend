@@ -20,6 +20,10 @@ import { multipleUpload, runUpload } from "../middleware/multer.js";
 import { Product } from "../models/productModel.js";
 import { escapeRegex } from "../utils/sanitize.js";
 import { stripExpiredAd } from "../utils/adValidation.js";
+import {
+  expireFeaturedPlacements,
+  getPublicFeaturedIdsForSearch,
+} from "../utils/featured.js";
 
 const router = express.Router();
 
@@ -80,6 +84,17 @@ router.get("/search", async (req, res) => {
     const excludeFeatured = ["1", "true"].includes(
       String(req.query.excludeFeatured || "").toLowerCase(),
     );
+
+    // Featured behaviour must use the exact same strict scope match as the
+    // public /featured endpoint. An ad featured in another city/scope is still
+    // a normal result here: it is neither boosted nor removed from the grid.
+    const searchNow = new Date();
+    await expireFeaturedPlacements(searchNow);
+    const { ids: featuredIds, idSet: featuredIdSet } =
+      await getPublicFeaturedIdsForSearch(
+        { category, city, location, state },
+        searchNow,
+      );
 
     /*
      * Public visibility: live approved ads plus expired ones.
@@ -177,7 +192,7 @@ router.get("/search", async (req, res) => {
     }
 
     if (excludeFeatured) {
-      andClauses.push({ featured: { $ne: true } });
+      andClauses.push({ _id: { $nin: featuredIds } });
     }
 
     // FILTER 7: Free-text keyword, over the fields a visitor would search.
@@ -238,20 +253,10 @@ router.get("/search", async (req, res) => {
                   default: 2,
                 },
               },
-              // Featured live ads rank above every other live ad; expired ads
-              // stay last even if someone featured one by mistake.
+              // Only ads featured for this exact search scope rank above the
+              // rest; placements from other scopes never bleed into the sort.
               featuredSort: {
-                $cond: [
-                  {
-                    $and: [
-                      { $eq: ["$featured", true] },
-                      { $ne: ["$status", "expired"] },
-                      { $ne: ["$isExpired", true] },
-                    ],
-                  },
-                  0,
-                  1,
-                ],
+                $cond: [{ $in: ["$_id", featuredIds] }, 0, 1],
               },
             },
           },
@@ -277,7 +282,10 @@ router.get("/search", async (req, res) => {
     }
 
 const total = facet?.total?.[0]?.count ?? 0;
-const products = (facet?.results ?? []).map(stripExpiredAd);
+const products = (facet?.results ?? []).map((product) => ({
+  ...stripExpiredAd(product),
+  featured: featuredIdSet.has(String(product._id)),
+}));
 
 console.log(
   `[search] category=${category || "-"} state=${state || "-"} city=${city || "-"} location=${location || "-"} adType=${adType || "-"} age=${ageMin || "-"}..${ageMax || "-"} search=${keyword || "-"}${usedLooseMatch ? " (loose match)" : ""} → ${products.length} of ${total} results`,

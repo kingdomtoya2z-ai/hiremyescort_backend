@@ -1,5 +1,6 @@
 import { cleanupExpiredTokens } from "./tokenManager.js";
 import createCheckAndExpireAds from "./adExpiryChecker.js";
+import { expireFeaturedPlacements } from "./featured.js";
 
 // Schedule token cleanup to run every hour (3600000 ms)
 export const startTokenCleanupJob = () => {
@@ -37,6 +38,26 @@ export const startAdExpiryJob = () => {
   ); // 6 hours in milliseconds
 
   console.log("✅ Ad expiry job scheduled to run every 6 hours");
+};
+
+/**
+ * Featured placements expire on their own timer, which can be much shorter
+ * than an ad's lifetime. Sweep every minute and lazily on reads so an expired
+ * placement is removed as soon as its time is up.
+ */
+export const startFeaturedExpiryJob = () => {
+  console.log("⭐ Starting featured placement expiry scheduler...");
+
+  expireFeaturedPlacements();
+
+  setInterval(
+    async () => {
+      await expireFeaturedPlacements();
+    },
+    60 * 1000,
+  ); // 1 minute
+
+  console.log("✅ Featured placement expiry job scheduled every 1 minute");
 };
 
 export default startTokenCleanupJob;

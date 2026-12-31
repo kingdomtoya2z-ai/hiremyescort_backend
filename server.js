@@ -13,6 +13,7 @@ import sitemapRoute from "./routes/sitemapRoute.js";
 import cors from "cors";
 import startTokenCleanupJob, {
   startAdExpiryJob,
+  startFeaturedExpiryJob,
 } from "./utils/tokenScheduler.js";
 import { prerenderMiddleware } from "./middleware/prerenderMiddleware.js";
 import { generalLimiter } from "./middleware/rateLimiter.js";
@@ -79,6 +80,7 @@ app.listen(PORT, () => {
   connectDB();
   startTokenCleanupJob(); // Start token cleanup job
   startAdExpiryJob(); // Start ad expiry job
+  startFeaturedExpiryJob(); // Restore featured ads when their placement ends
   console.log(`Server is listening at port:${PORT}`);
 });
 

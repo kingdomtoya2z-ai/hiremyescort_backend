@@ -64,8 +64,20 @@ const productSchema = new mongoose.Schema(
       bought: { type: Number, default: 0 },
       total: { type: Number, default: 0 },
     },
-    /** Admin-picked featured placement. At most MAX_FEATURED_ADS per city. */
+    /**
+     * Admin-picked featured placement overlay. At most MAX_FEATURED_ADS active
+     * placements exist per exact scope container (city, state, category or
+     * global). Expiry clears only these overlay fields, restoring the ad to its
+     * original state without changing status or content.
+     */
     featured: { type: Boolean, default: false },
+    featuredScope: {
+      type: String,
+      enum: ["", "city", "state", "category", "global"],
+      default: "",
+    },
+    featuredStartedAt: { type: Date, default: null },
+    featuredExpiresAt: { type: Date, default: null },
     approvalDate: { type: Date, default: null },
     expiryDate: { type: Date, default: null },
     isExpired: { type: Boolean, default: false },
@@ -88,10 +100,16 @@ productSchema.index({
 // Featured ads are looked up on their own for the public listing section.
 productSchema.index({
   featured: 1,
+  featuredScope: 1,
+  featuredExpiresAt: 1,
   status: 1,
   isExpired: 1,
   category: 1,
   city: 1,
+  state: 1,
 });
+
+// Expiry sweep: only rows carrying a placement with a past date.
+productSchema.index({ featured: 1, featuredExpiresAt: 1 });
 
 export const Product = mongoose.model("Product", productSchema);
