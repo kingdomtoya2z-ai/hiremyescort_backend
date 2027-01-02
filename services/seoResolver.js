@@ -1,6 +1,11 @@
 import { SEO } from "../models/seoModel.js";
 import { State } from "../models/statesCitiesModel.js";
 import { Product } from "../models/productModel.js";
+import {
+  normalizeSeoFields,
+  normalizeSeoHtml,
+  normalizeSeoLinkTags,
+} from "../utils/seoHtml.js";
 
 const SITE_URL = (process.env.FRONTEND_URL || "https://www.hiremyescort.com").replace(/\/$/, "");
 
@@ -181,7 +186,7 @@ function generatedFallback({ category, cityName, locationName, product }) {
  * Returns { title, description, keywords, canonical, ogImage, ogUrl, robots, htmlSnippet, linkTag, source }
  * Never throws — always returns at least generated fallback.
  */
-export async function resolveSEOForPath(inputPath) {
+async function resolveSEOForPathRaw(inputPath) {
   const rawPath = String(inputPath || "/").split("?")[0].split("#")[0] || "/";
   const cleanPath = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
   // Canonical must be ONE stable URL per page: no trailing slash (except
@@ -309,6 +314,11 @@ export async function resolveSEOForPath(inputPath) {
   return { ...fb, canonical, ogUrl: canonical, ogImage: `${SITE_URL}/logo.png`, robots: "noindex, follow", source: "unknown-fallback" };
 }
 
+export async function resolveSEOForPath(inputPath) {
+  const resolved = await resolveSEOForPathRaw(inputPath);
+  return { ...resolved, ...normalizeSeoFields(resolved) };
+}
+
 export function buildPrerenderHtml({ title, description, keywords, canonical, ogUrl, ogImage, robots, htmlSnippet, linkTag }) {
   const t = xmlEscape(title);
   const d = xmlEscape(description);
@@ -317,15 +327,12 @@ export function buildPrerenderHtml({ title, description, keywords, canonical, og
   const ou = xmlEscape(ogUrl || canonical || SITE_URL);
   const oi = xmlEscape(ogImage || `${SITE_URL}/logo.png`);
   const r = xmlEscape(robots || "index, follow");
-  // linkTag comes from admin — inject as-is (admin-trusted). Strip <script> for crawler safety.
-  // Also strip any admin <link rel="canonical"> — the system already emits the
-  // ONE correct absolute canonical above; a second (often relative-URL /
-  // trailing-slash) canonical from admin input makes crawlers ignore both.
-  const safeLinkTag = String(linkTag || "")
-    .replace(/<script[\s\S]*?<\/script>/gi, "")
-    .replace(/<link\b[^>]*\brel\s*=\s*["']canonical["'][^>]*>/gi, "");
-  // htmlSnippet is admin rich content — strip scripts/iframes for crawler HTML, keep formatting.
-  const safeSnippet = String(htmlSnippet || "").replace(/<script[\s\S]*?<\/script>/gi, "").replace(/<iframe[\s\S]*?<\/iframe>/gi, "");
+  // Keep only repaired/sanitized meta and link tags from admin input. Canonical
+  // is owned by the system so admin-supplied canonical tags are dropped.
+  const safeLinkTag = normalizeSeoLinkTags(linkTag);
+  // Admin rich content — repair escaped markup and strip scripts/iframes while
+  // preserving formatting and clickable links.
+  const safeSnippet = normalizeSeoHtml(htmlSnippet);
   const snippetBlock = safeSnippet
     ? `<div class="seo-content">${safeSnippet}</div>`
     : `<p>${d}</p>`;

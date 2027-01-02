@@ -509,8 +509,54 @@ export const addProduct = async (req, res) => {
   }
 };
 
-export const getAllProduct = async (_, res) => {
+const PUBLIC_CATALOGUE_FILTER = {
+  $or: [
+    {
+      status: "approved",
+      isExpired: false,
+      approvalDate: { $ne: null, $exists: true },
+      expiryDate: { $ne: null, $exists: true },
+    },
+    { isExpired: true },
+    { status: "expired" },
+  ],
+};
+
+export const getAllProduct = async (req, res) => {
   try {
+    /*
+     * Cheap sitemap index mode: instead of streaming the full ~10 MB catalogue
+     * (all descriptions/photos/contact fields) to compute the handful of
+     * category+city pages that exist, group in Mongo and return one tiny row
+     * per city/category with its latest update stamp.
+     */
+    if (String(req?.query?.view || "").toLowerCase() === "index") {
+      const rows = await Product.aggregate([
+        { $match: PUBLIC_CATALOGUE_FILTER },
+        {
+          $group: {
+            _id: { category: "$category", city: "$city" },
+            updatedAt: { $max: { $ifNull: ["$updatedAt", "$createdAt"] } },
+          },
+        },
+      ]).allowDiskUse(true);
+
+      res.setHeader("Cache-Control", "public, max-age=60, s-maxage=300");
+      return res.status(200).json({
+        success: true,
+        products: rows
+          .filter((row) => row?._id?.category && row?._id?.city)
+          .map((row) => ({
+            _id: `${row._id.category}/${row._id.city}`,
+            category: row._id.category,
+            city: row._id.city,
+            location: "",
+            createdAt: row.updatedAt,
+            updatedAt: row.updatedAt,
+          })),
+      });
+    }
+
     /*
      * The public catalogue contains live ads and expired ones.
      *
@@ -523,18 +569,7 @@ export const getAllProduct = async (_, res) => {
      * before the migration has run, so a deployment does not briefly 404 every
      * expired profile.
      */
-    const products = await Product.find({
-      $or: [
-        {
-          status: "approved",
-          isExpired: false,
-          approvalDate: { $ne: null, $exists: true },
-          expiryDate: { $ne: null, $exists: true },
-        },
-        { isExpired: true },
-        { status: "expired" },
-      ],
-    })
+    const products = await Product.find(PUBLIC_CATALOGUE_FILTER)
       .lean()
       .exec();
 

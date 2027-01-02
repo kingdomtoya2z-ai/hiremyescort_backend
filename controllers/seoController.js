@@ -1,6 +1,7 @@
 import { SEO } from "../models/seoModel.js";
 import { User } from "../models/userModel.js";
 import { resolveSEOForPath, buildPrerenderHtml } from "../services/seoResolver.js";
+import { normalizeSeoFields, normalizeSeoText } from "../utils/seoHtml.js";
 
 // Update SEO data (handles all levels: category only, category+city, category+city+location)
 export const updateSEO = async (req, res) => {
@@ -19,63 +20,77 @@ export const updateSEO = async (req, res) => {
     console.log("updateSEO Request Body:", req.body);
     console.log("updateSEO User:", req.user);
 
+    const normalizedCategory = normalizeSeoText(category).toLowerCase();
+    const normalizedState = normalizeSeoText(state).toLowerCase();
+    const normalizedCity = normalizeSeoText(city).toLowerCase();
+    const normalizedLocation = normalizeSeoText(location).toLowerCase();
+
     // Validate: at least category is required
-    if (!category) {
+    if (!normalizedCategory) {
       return res.status(400).json({
         success: false,
         message: "Category is required",
       });
     }
 
-    // Build query object based on what fields are provided
-    const query = { category };
-
-    // Always include state and city (as empty strings if not provided)
-    // IMPORTANT: Normalize to lowercase for consistent matching
-    query.state = state ? state.toLowerCase() : "";
-    query.city = city ? city.toLowerCase() : "";
-
     // Validate: if only state or only city is provided, reject
-    if ((state && !city) || (!state && city)) {
+    if (
+      (normalizedState && !normalizedCity) ||
+      (!normalizedState && normalizedCity)
+    ) {
       return res.status(400).json({
         success: false,
         message: "Both state and city must be provided together, or neither",
       });
     }
 
-    // Always include location (as empty string if not provided)
-    query.location = location ? location.toLowerCase() : "";
-
     // Validate: if location is provided, state and city must also be provided
-    if (location && (!state || !city)) {
+    if (normalizedLocation && (!normalizedState || !normalizedCity)) {
       return res.status(400).json({
         success: false,
         message: "State and city are required when location is provided",
       });
     }
 
+    // Build query object based on normalized scope.
+    const query = {
+      category: normalizedCategory,
+      state: normalizedState,
+      city: normalizedCity,
+      location: normalizedLocation,
+    };
+
     console.log("📝 updateSEO Query (normalized):", query);
 
-    // Update or create SEO data
+    // Update or create SEO data. Normalise HTML so escaped/quoted admin
+    // uploads become valid markup before they reach the public site.
     const updateData = {
-      category,
-      state: state ? state.toLowerCase() : "",
-      city: city ? city.toLowerCase() : "",
-      location: location ? location.toLowerCase() : "",
+      category: normalizedCategory,
+      state: normalizedState,
+      city: normalizedCity,
+      location: normalizedLocation,
+    };
+    const incomingFields = {
       title,
       description,
       keywords,
       htmlSnippet,
       linkTag,
     };
+    const normalizedFields = normalizeSeoFields(incomingFields);
+    for (const key of Object.keys(incomingFields)) {
+      if (incomingFields[key] !== undefined) {
+        updateData[key] = normalizedFields[key];
+      }
+    }
 
     console.log("📝 updateSEO Update Data (normalized):", {
       category: updateData.category,
       state: updateData.state || "EMPTY",
       city: updateData.city || "EMPTY",
       location: updateData.location || "EMPTY",
-      titleLength: title?.length || 0,
-      descriptionLength: description?.length || 0,
+      titleLength: updateData.title?.length || 0,
+      descriptionLength: updateData.description?.length || 0,
     });
 
     // Only set createdBy if it's a valid ObjectId (not admin string)
@@ -118,10 +133,10 @@ export const getSEO = async (req, res) => {
     let { category, state, city, location } = req.query;
 
     // IMPORTANT: Normalize all query parameters to lowercase for consistent matching
-    category = category ? category.toLowerCase() : "";
-    state = state ? state.toLowerCase() : "";
-    city = city ? city.toLowerCase() : "";
-    location = location ? location.toLowerCase() : "";
+    category = normalizeSeoText(category).toLowerCase();
+    state = normalizeSeoText(state).toLowerCase();
+    city = normalizeSeoText(city).toLowerCase();
+    location = normalizeSeoText(location).toLowerCase();
 
     console.log("🔍 getSEO called with query params (normalized):", {
       category,
@@ -199,6 +214,8 @@ export const getSEO = async (req, res) => {
       }
     }
 
+    res.setHeader("Cache-Control", "no-store");
+
     if (!seoData) {
       console.log("❌ No SEO data found at any level");
       return res.status(200).json({
@@ -218,13 +235,7 @@ export const getSEO = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      seo: {
-        title: seoData.title,
-        description: seoData.description,
-        keywords: seoData.keywords,
-        htmlSnippet: seoData.htmlSnippet,
-        linkTag: seoData.linkTag,
-      },
+      seo: normalizeSeoFields(seoData),
     });
   } catch (error) {
     console.error("getSEO error:", error);
@@ -239,11 +250,15 @@ export const getSEO = async (req, res) => {
 // Get all SEO data (for admin viewing/managing)
 export const getAllSEO = async (req, res) => {
   try {
-    const seoList = await SEO.find().sort({ createdAt: -1 });
+    const seoList = await SEO.find().sort({ createdAt: -1 }).lean();
+    const normalizedList = seoList.map((record) => ({
+      ...record,
+      ...normalizeSeoFields(record),
+    }));
 
     return res.status(200).json({
       success: true,
-      seoList,
+      seoList: normalizedList,
     });
   } catch (error) {
     console.error("getAllSEO error:", error);
@@ -289,7 +304,7 @@ export const getSEOByPath = async (req, res) => {
   try {
     const inputPath = req.query.path || req.query.url || "/";
     const seo = await resolveSEOForPath(inputPath);
-    res.setHeader("Cache-Control", "public, max-age=300, s-maxage=600");
+    res.setHeader("Cache-Control", "no-store");
     return res.status(200).json({ success: true, path: inputPath, seo });
   } catch (error) {
     console.error("getSEOByPath error:", error);
@@ -312,7 +327,7 @@ export const getPrerenderHtml = async (req, res) => {
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.setHeader("X-Prerendered", "true");
     res.setHeader("X-SEO-Source", seo.source || "unknown");
-    res.setHeader("Cache-Control", "public, max-age=300, s-maxage=600");
+    res.setHeader("Cache-Control", "no-store");
     return res.status(200).send(html);
   } catch (error) {
     console.error("getPrerenderHtml error:", error);
